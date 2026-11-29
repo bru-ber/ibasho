@@ -383,7 +383,9 @@ def start_slurl(cfg, region: str | None = None) -> list[str]:
         place = json.loads((cfg.state_dir / "last_place.json").read_text(encoding="utf-8"))
         if place.get("grid") != cfg.grid_arg or time.time() - float(place["t"]) > 30 * 86400:
             return []
-        x, y, z = (min(255, max(0, int(v))) for v in place["pos"])
+        x, y, z = (max(0, int(v)) for v in place["pos"])
+        # Region bounds constrain X and Y, not skybox altitudes.
+        x, y = min(255, x), min(255, y)
         region = urllib.parse.quote(str(place["region"]))
     except (OSError, ValueError, KeyError, TypeError):
         return []
