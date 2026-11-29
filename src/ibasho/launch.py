@@ -11,8 +11,9 @@ it starts with a harmless letter, needs no quotes, and the stub's path is relati
 escaped for the tokenizer.
 
 On Linux the viewer gets an ordinary argument list, and the `--leap` value names the interpreter by its absolute
-path (LLProcess looks a bare name up on PATH there). The binary is started directly rather than through Linden
-Lab's wrapper script, which doesn't `exec` it (the pid would be the script's), so the wrapper's environment
+path (LLProcess looks a bare name up on PATH there), encoded as an LLSD array of command strings because the
+viewer parses the value as LLSD notation. The binary is started directly rather than through Linden Lab's wrapper
+script, which doesn't `exec` it (the pid would be the script's), so the wrapper's environment
 (its own lib/ on LD_LIBRARY_PATH) is set here.
 """
 
@@ -43,9 +44,7 @@ def leap_command(python: Path, stub: Path, posix: bool | None = None) -> tuple[P
     python, stub = Path(python), Path(stub)
     if posix if posix is not None else os.name != "nt":
         value = f"{tokenizer_escape(python.as_posix())} {tokenizer_escape(stub.as_posix())}"
-        if value[0] in NOTATION_STARTS:
-            raise LaunchError(f"the interpreter's path {str(python)!r} would be misread by the viewer")
-        return python.parent, value
+        return python.parent, json.dumps([value], ensure_ascii=False)
     cwd = python.parent
     try:
         script = Path(os.path.relpath(stub, cwd)).as_posix()
@@ -126,4 +125,6 @@ def viewer_process(exe: Path, args: list[str]) -> tuple[list[str] | str, Path, d
         # their own and go back to the system when freed (a test grid: 1.6 GB, then 0.9 GB on leaving; without it
         # 1.9 GB, kept).
         env["MALLOC_MMAP_THRESHOLD_"] = "131072"
-    return [str(binary), *args], root, env
+    # Always start our own Linux viewer: handing a starting SLURL to another viewer can cause an early exit.
+    # Prepend the setting so a caller's --url, which stops option parsing, stays last.
+    return [str(binary), "--set", "SLURLPassToOtherInstance", "0", *args], root, env

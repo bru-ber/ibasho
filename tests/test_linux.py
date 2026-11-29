@@ -38,8 +38,11 @@ def test_linux_command_and_environment(tmp_path, monkeypatch):
     monkeypatch.setenv("LD_LIBRARY_PATH", "/usr/local/lib")
     monkeypatch.delenv("LP_NUM_THREADS", raising=False)
     monkeypatch.delenv("MALLOC_MMAP_THRESHOLD_", raising=False)
-    cmd, cwd, env = launch.viewer_process(root / "ibasho-viewer", ["--grid", "x y"])
-    assert cmd == [str(root / "bin" / "ibasho-viewer-bin"), "--grid", "x y"]   # a list: no shell, no quoting
+    args = ["--grid", "x y", "--url", "secondlife://TestRegion/128/128/25"]
+    cmd, cwd, env = launch.viewer_process(root / "ibasho-viewer", args)
+    assert cmd == [str(root / "bin" / "ibasho-viewer-bin"), "--set", "SLURLPassToOtherInstance", "0",
+                   "--grid", "x y", "--url", "secondlife://TestRegion/128/128/25"]   # no shell, --url stays last
+    assert args == ["--grid", "x y", "--url", "secondlife://TestRegion/128/128/25"]
     assert cwd == root
     assert env["LD_LIBRARY_PATH"].startswith(str(root / "lib"))
     assert env["LD_LIBRARY_PATH"].endswith("/usr/local/lib")
@@ -48,8 +51,23 @@ def test_linux_command_and_environment(tmp_path, monkeypatch):
 
 
 def test_leap_command_on_linux_names_python_absolutely():
-    _, value = launch.leap_command(Path("/opt/ibasho/bin/python3"), Path("/opt/x y/stub.py"), posix=True)
-    assert value == "/opt/ibasho/bin/python3 /opt/x\\ y/stub.py"
+    python = Path("/opt/ibasho/bin/python3")
+    cwd, value = launch.leap_command(python, Path("/opt/x y/stub.py"), posix=True)
+    assert cwd == python.parent
+    assert json.loads(value) == ["/opt/ibasho/bin/python3 /opt/x\\ y/stub.py"]
+
+
+def test_leap_command_on_linux_keeps_unicode_paths():
+    _, value = launch.leap_command(Path("/opt/ibasho/bin/python3"), Path("/opt/étoile/stub.py"), posix=True)
+    assert "étoile" in value
+    assert json.loads(value) == ["/opt/ibasho/bin/python3 /opt/étoile/stub.py"]
+
+
+def test_windows_viewer_process_unchanged(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "win32")
+    exe = tmp_path / "viewer.exe"
+    args = ["--grid", "x y", "--url", "secondlife://TestRegion/128/128/25"]
+    assert launch.viewer_process(exe, args) == (launch.windows_cmdline([str(exe), *args]), exe.parent, {})
 
 
 def write_config(tmp_path, server=""):
