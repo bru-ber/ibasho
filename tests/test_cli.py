@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
-from ibasho.cli import main
+from ibasho.cli import lifecycle, main
 
 
 def run(world, capsys, *args) -> tuple[int, str, str]:
@@ -20,6 +22,20 @@ def later(secs, fn):
     t = threading.Timer(secs, fn)
     t.start()
     return t
+
+
+def test_start_slurl_preserves_skybox_altitude(tmp_path):
+    cfg = SimpleNamespace(grid_arg=lifecycle.LINDEN_GRIDS["secondlife"], state_dir=tmp_path)
+    path = tmp_path / "last_place.json"
+    for pos, coordinates in (
+        ([20, 30, 14], "20/30/14"),
+        ([20, 30, 2000], "20/30/2000"),
+        ([-5, 300, 4096], "0/255/4096"),
+        ([20, 30, -1], "20/30/0"),
+    ):
+        path.write_text(json.dumps({"grid": cfg.grid_arg, "region": "Test Region", "pos": pos,
+                                    "t": time.time()}), encoding="utf-8")
+        assert lifecycle.start_slurl(cfg) == ["--url", f"secondlife://Test%20Region/{coordinates}"]
 
 
 def test_status(world_connected, capsys):
