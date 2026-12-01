@@ -279,6 +279,12 @@ def build(config: str | None = None, bridge=None):
         from . import slai_ext
         return await call(context, job=lambda ctx: slai_ext.run_status(ctx, json_output=json))
 
+    @tool(read_only=True)
+    async def pose(context: Context):
+        """Return the avatar's current physical state without changing viewer state."""
+        from . import slai_ext
+        return await call(context, job=slai_ext.run_pose)
+
     @tool()
     async def up(context: Context, timeout: float = 180):
         """Start Ibasho and log in from the saved login; returns once I'm in world (can take a few minutes)."""

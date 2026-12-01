@@ -6,8 +6,19 @@ import argparse
 import asyncio
 import json
 import types
+from unittest.mock import Mock
 
 from ibasho import slai_ext
+from ibasho.api import Api, ApiError
+
+
+POSE = {
+    "region": "Example Region",
+    "pos": [228.3, 99.1, 77.0],
+    "heading": 90,
+    "sitting": False,
+    "flying": True,
+}
 
 
 def test_clear_stale_self_identity_resets_daemon_fields():
@@ -83,6 +94,64 @@ def test_status_json_skips_money_balance(monkeypatch):
     calls.clear()
     slai_ext.run_status(ctx, json_output=False)
     assert calls == [("status", False), ("balance", None)]
+
+
+def test_run_pose_returns_native_state_as_json():
+    api = types.SimpleNamespace(op=Mock(return_value=POSE))
+    ctx = types.SimpleNamespace(api=api)
+
+    assert json.loads(slai_ext.run_pose(ctx)) == POSE
+    api.op.assert_called_once_with("IbashoAgent", "pose")
+
+
+def test_run_pose_propagates_native_error():
+    import pytest
+
+    api = Api(types.SimpleNamespace(http_port=0))
+    api.cmd = Mock(return_value={"error": "no avatar"})
+    ctx = types.SimpleNamespace(api=api)
+
+    with pytest.raises(ApiError, match=r"IbashoAgent\.pose: no avatar"):
+        slai_ext.run_pose(ctx)
+    api.cmd.assert_called_once_with("IbashoAgent", "pose", None, timeout=15)
+
+
+def test_mcp_pose_has_no_arguments_and_returns_only_json_text(monkeypatch):
+    import pytest
+
+    pytest.importorskip("mcp")
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    from ibasho import mcp_server
+
+    api = types.SimpleNamespace(op=Mock(return_value=POSE))
+    monkeypatch.setattr(mcp_server.Ctx, "api", property(lambda ctx: api))
+
+    async def exercise():
+        server = mcp_server.build()
+        async with create_connected_server_and_client_session(server._mcp_server) as client:
+            tools = await client.list_tools()
+            pose = next(tool for tool in tools.tools if tool.name == "pose")
+            assert pose.annotations.read_only_hint is True
+            assert pose.input_schema.get("properties", {}) == {}
+            assert pose.input_schema.get("required", []) == []
+
+            result = await client.call_tool("pose", {})
+            assert not result.is_error
+            assert result.structured_content is None
+            assert [block.type for block in result.content] == ["text"]
+            assert json.loads(result.content[0].text) == POSE
+            api.op.assert_called_once_with("IbashoAgent", "pose")
+
+            api.op.reset_mock()
+            api.op.side_effect = ApiError("IbashoAgent.pose: no avatar")
+            result = await client.call_tool("pose", {})
+            assert result.is_error
+            assert [block.type for block in result.content] == ["text"]
+            assert "IbashoAgent.pose: no avatar" in result.content[0].text
+            api.op.assert_called_once_with("IbashoAgent", "pose")
+
+    asyncio.run(exercise())
 
 
 def test_serialize_wake_includes_raw_metadata():

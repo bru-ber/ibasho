@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <noreply@openai.com>
+Date: Tue, 1 Dec 2026 21:56:05 +0000
+Subject: [PATCH] slAI: expose passive avatar pose
+
+Expose the existing avatar position and movement state through IbashoAgent.pose. Reply with an error when the avatar or region is unavailable.
+---
+ indra/newview/ibashoagent.cpp | 3 +++
+ indra/newview/ibashocommon.h  | 1 +
+ indra/newview/ibashomove.cpp  | 7 +++++++
+ 3 files changed, 11 insertions(+)
+
+diff --git a/indra/newview/ibashoagent.cpp b/indra/newview/ibashoagent.cpp
+index 70c7bcd..43123f3 100644
+--- a/indra/newview/ibashoagent.cpp
++++ b/indra/newview/ibashoagent.cpp
+@@ -1259,6 +1259,9 @@ public:
+             "refused with a notice and an IbashoEvents {event: \"refused\"}.",
+             &IbashoAgentListener::messages,
+             llsd::map("reply", LLSD()));
++        add("pose",
++            "Read the avatar's physical state. Replies {region, pos, heading, sitting, flying}.",
++            [](const LLSD& data) { ibasho::pose(data); });
+         add("uploadMesh",
+             "Upload a model (.dae, .gltf, .glb) through the model upload floater, as picking the file for\n"
+             "the high LOD does: lower LODs and physics as the floater generates them by default, then\n"
+diff --git a/indra/newview/ibashocommon.h b/indra/newview/ibashocommon.h
+index 48fb45e..a9cf230 100644
+--- a/indra/newview/ibashocommon.h
++++ b/indra/newview/ibashocommon.h
+@@ -60,6 +60,7 @@ namespace ibasho
+ 
+     // IbashoAgent ops that live in their own files (ibashomove.cpp, ibashomesh.cpp).
+     void move(const LLSD& request);
++    void pose(const LLSD& request);
+     void stopMove(const LLSD& request);
+     void probeGround(const LLSD& request);
+ 
+diff --git a/indra/newview/ibashomove.cpp b/indra/newview/ibashomove.cpp
+index ce94337..8a99530 100644
+--- a/indra/newview/ibashomove.cpp
++++ b/indra/newview/ibashomove.cpp
+@@ -148,6 +148,13 @@ namespace
+     }
+ }
+ 
++void pose(const LLSD& request)
++{
++    if (!isAgentAvatarValid() || !gAgent.getRegion())
++        return replyTo(request, llsd::map("error", "no avatar"));
++    replyTo(request, where());
++}
++
+ void move(const LLSD& data)
+ {
+     if (!isAgentAvatarValid() || !gAgent.getRegion())

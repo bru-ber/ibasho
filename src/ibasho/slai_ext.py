@@ -50,6 +50,11 @@ def run_status(ctx: Any, *, json_output: bool = False) -> None:
         money.balance(ctx, argparse.Namespace())
 
 
+def run_pose(ctx: Any) -> str:
+    """Return the native avatar pose as JSON."""
+    return json.dumps(ctx.api.op("IbashoAgent", "pose"), ensure_ascii=False)
+
+
 def _bound_json_value(value: Any, *, max_str: int = 1024, depth: int = 0) -> Any:
     if depth >= 4:
         return "<truncated>"
