@@ -156,14 +156,17 @@ async def test_prim_create_returns_the_id(world_connected):
     assert made["pos"] == [128, 128, 25] and made["color"] == [1, 0.5, 0] and made["phantom"] is True
 
 
-async def test_look_returns_the_picture_inline(world_connected):
+@pytest.mark.parametrize("tool", ["look", "shot"])
+async def test_picture_tools_return_the_picture_inline(world_connected, tool):
     w = world_connected
     w.viewer.handlers[("LLViewerWindow", "saveSnapshot")] = snapshot
     w.viewer.handlers[("IbashoAgent", "parcel")] = lambda d: {"region": {"name": "Testplace"}, "parcel": {}}
     w.viewer.handlers[("IbashoObjects", "nearby")] = lambda d: {"objects": []}
-    r = await call(w, "look")
+    r = await call(w, tool)
     assert not r.is_error
-    assert text_of(r).startswith("at Testplace [128.0, 128.0, 22.0]") and "\nshot " in text_of(r)
+    if tool == "look":
+        assert text_of(r).startswith("at Testplace [128.0, 128.0, 22.0]") and "\nshot " in text_of(r)
+    assert w.viewer.sent("LLViewerWindow", "saveSnapshot")[-1]["showui"] is False
     img = [c for c in r.content if c.type == "image"]
     assert len(img) == 1 and img[0].mime_type == "image/jpeg"
     from PIL import Image
