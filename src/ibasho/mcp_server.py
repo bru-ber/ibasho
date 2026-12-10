@@ -298,6 +298,11 @@ def build(config: str | None = None, bridge=None):
     # ----- seeing -----
 
     @tool(read_only=True)
+    async def shot(context: Context):
+        """Return a picture of the current viewer camera without the viewer UI."""
+        return await call(context, argv("shot"), pictures=True)
+
+    @tool(read_only=True)
     async def look(context: Context, picture: bool = True, labels: float = 0, ui: bool = False, all: bool = False):
         """Where I am, who and what is near, what happened since my last look, unread IMs, and a picture.
         labels: write names of things within this many metres onto the picture. all: every event kept, not just
