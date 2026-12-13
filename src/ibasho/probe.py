@@ -25,6 +25,11 @@ class Profile:
     feet: float
     points: list[tuple[float, float | None | str]]   # (distance, height vs feet | None: no ground | "?")
     source: str
+    feet_source: str = ""
+    bearing_deg: float | None = None
+    sample_distances: list[float] | None = None
+    sample_points: list[list[float]] | None = None
+    raw_points: list[dict] | None = None
 
 
 def first_drop(profile: Profile, limit: float = 1.5) -> float | None:
@@ -79,12 +84,27 @@ def _viewer(api: Api, here, bearing_deg, dist, step) -> Profile | None:
         r = api.op("IbashoAgent", "probeGround", {"points": pts, "top": here[2] + 3, "depth": 45}, timeout=10)
     except ApiError:
         return None
-    feet = float(r.get("feet", here[2] - 0.9))
+    if "feet" in r and r["feet"] is not None:
+        feet = float(r["feet"])
+        feet_source = "viewer"
+    else:
+        feet = here[2] - 0.9
+        feet_source = "python_fallback"
+    raw_pts = r.get("points") or []
     out = []
-    for d, p in zip(ds, r.get("points") or []):
+    for d, p in zip(ds, raw_pts):
         g = _ground(p or {})
         out.append((d, None if g is None else round(g - feet, 2)))
-    return Profile(feet, out, "viewer")
+    return Profile(
+        feet,
+        out,
+        "viewer",
+        feet_source=feet_source,
+        bearing_deg=bearing_deg,
+        sample_distances=ds,
+        sample_points=pts,
+        raw_points=[dict(p) if isinstance(p, dict) else {} for p in raw_pts],
+    )
 
 
 def _attachment(api: Api, bearing_deg, dist, step, channel: int, timeout: float = 8) -> Profile | None:
@@ -100,7 +120,9 @@ def _attachment(api: Api, bearing_deg, dist, step, channel: int, timeout: float 
             since = max(since, e["seq"])
             msg = (e.get("data") or {}).get("message") or ""
             if isinstance(msg, str) and msg.startswith("IBASHO|probe|"):
-                return parse_attachment(msg)
+                prof = parse_attachment(msg)
+                prof.bearing_deg = bearing_deg
+                return prof
     return None
 
 
@@ -110,4 +132,10 @@ def parse_attachment(msg: str) -> Profile:
     for pair in filter(None, prof.split(",")):
         d, dz = pair.split(":")
         out.append((float(d), None if dz == "X" else UNKNOWN if dz == "?" else float(dz)))
-    return Profile(float(feet), out, "attachment")
+    return Profile(
+        float(feet),
+        out,
+        "attachment",
+        feet_source="attachment",
+        sample_distances=[d for d, _ in out],
+    )

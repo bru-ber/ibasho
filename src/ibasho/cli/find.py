@@ -102,6 +102,37 @@ def places(ctx: Ctx, a):
               ("" if a.guide or why else "; logged in, `places` searches in world, as the account") + ")")
     elif held_back:
         print(f"({r.maturity.capitalize()} places at most: what this account's own maturity setting allows)")
+    return {
+        "source": "web" if web else "viewer",
+        "fallback_reason": why or None,
+        "query": query,
+        "category": a.category,
+        "sort": a.sort,
+        "guide": bool(a.guide),
+        "page": r.page,
+        "more": r.more,
+        "maturity": r.maturity,
+        "places": [
+            {
+                "id": p.id or None,
+                "kind": p.kind,
+                "name": p.name,
+                "region": p.region or None,
+                "pos": list(p.pos) if p.pos is not None else None,
+                "raw_pos": list(p.raw_pos) if p.raw_pos is not None else None,
+                "pos_is_default": p.pos_is_default,
+                "global_pos": list(p.global_pos) if p.global_pos is not None else None,
+                "slurl": p.slurl or None,
+                "rating": p.rating or None,
+                "category": p.category or None,
+                "traffic": p.traffic,
+                "for_sale": p.for_sale,
+                "area": p.area,
+                "description": p.description or None,
+            }
+            for p in r.places
+        ],
+    }
 
 
 def fmt_place(n: int, p: search.Place) -> str:

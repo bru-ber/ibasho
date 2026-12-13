@@ -54,6 +54,12 @@ class Place:
     category: str = ""
     traffic: int | None = None
     description: str = ""
+    id: str = ""
+    global_pos: tuple[float, float, float] | None = None
+    pos_is_default: bool = False
+    raw_pos: tuple[float, float, float] | None = None
+    for_sale: bool | None = None
+    area: float | None = None
 
     @property
     def slurl(self) -> str:
@@ -171,12 +177,19 @@ def parse_place(block: str) -> Place | None:
         return None
     p = Place(kind=kind, name=name)
     m = re.search(r'href="(https?://maps\.secondlife\.com/secondlife/[^"]+)"', block)
-    where = parse_slurl(html.unescape(m.group(1))) if m else None
+    slurl_text = html.unescape(m.group(1)) if m else None
+    where = parse_slurl(slurl_text) if slurl_text else None
     if where is None:
         m = re.search(r'href="(secondlife://[^"]+)"', block)
-        where = parse_slurl(html.unescape(m.group(1))) if m else None
+        slurl_text = html.unescape(m.group(1)) if m else None
+        where = parse_slurl(slurl_text) if slurl_text else None
     if where:
         p.region, p.pos = where[0], where[1:]
+        sm = SLURL.match(slurl_text.strip()) if slurl_text else None
+        if not (sm and sm.group("x") and sm.group("y") and sm.group("z")):
+            p.pos_is_default = True
+    else:
+        p.pos_is_default = True
     m = re.search(r'font-semibold text-sm">\s*(General|Moderate|Adult)\s*<', block)
     p.rating = m.group(1) if m else ""
     p.category = _field(block, "Category")
@@ -269,13 +282,26 @@ def from_viewer(reply: dict, page: int, maturity: str, category_label: str = "",
         if not name:
             continue
         place = Place(kind="parcel", name=name, category=category_label)
+        if isinstance(p.get("id"), str):
+            place.id = p["id"]
         pos = p.get("pos")
         xyz = [_number(v) for v in pos] if isinstance(pos, list) and len(pos) == 3 else []
         region = plain(p["region"]) if isinstance(p.get("region"), str) else ""
         if region and len(xyz) == 3 and None not in xyz:
             place.region = region
+            place.raw_pos = (xyz[0], xyz[1], xyz[2])
             place.pos = (float(min(max(round(xyz[0]), 0), 256)), float(min(max(round(xyz[1]), 0), 256)),
                          float(min(max(round(xyz[2]), 0), 4096)))
+        else:
+            place.pos_is_default = True
+        gpos = p.get("global")
+        gxyz = [_number(v) for v in gpos] if isinstance(gpos, list) and len(gpos) == 3 else []
+        if len(gxyz) == 3 and None not in gxyz:
+            place.global_pos = (gxyz[0], gxyz[1], gxyz[2])
+        if isinstance(p.get("for_sale"), bool):
+            place.for_sale = p["for_sale"]
+        if (area := _number(p.get("area"))) is not None:
+            place.area = area
         if p.get("rating") in ("General", "Moderate", "Adult"):
             place.rating = p["rating"]
         if (t := _number(p.get("traffic"))) is not None and not (by_name and t <= 0):

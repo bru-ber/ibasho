@@ -78,7 +78,7 @@ def tool_line(d: dict) -> bool:
         (d.get("source") == 2 and d.get("from") in TOOL_OBJECTS)
 
 
-def wake_worthy(e: dict, me: str | None, money_events: bool = False) -> bool:
+def wake_worthy(e: dict, me: str | None, money_events: bool = False, structured: bool = False) -> bool:
     """`money_events`: the viewer reports payments as `money` events (the Ibasho viewer), so its payment
     notifications would say the same twice."""
     k, d = e["kind"], e.get("data") or {}
@@ -97,7 +97,7 @@ def wake_worthy(e: dict, me: str | None, money_events: bool = False) -> bool:
     if k == "notify":
         if d.get("name") == "IMToast":
             return False   # the im event already said it
-        if d.get("replayed") and d.get("shown_before"):
+        if not structured and d.get("replayed") and d.get("shown_before"):
             return False   # shown again at login, and already seen when it came
         if money_events and d.get("name") in MONEY_NOTIFY:
             return False
@@ -119,12 +119,12 @@ def wake_worthy(e: dict, me: str | None, money_events: bool = False) -> bool:
     return bool(isinstance(d, dict) and d.get("wake"))   # side channels (hearing, the keeper) say so themselves
 
 
-def notable(e: dict, me: str | None, money_events: bool = False) -> bool:
+def notable(e: dict, me: str | None, money_events: bool = False, structured: bool = False) -> bool:
     """For `look`: wake-worthy things plus my own words, minus tool chatter."""
     d = e.get("data") or {}
     if e["kind"] == "chat":
         return not tool_line(d) and d.get("chat_type") not in (4, 5)
-    return wake_worthy(e, me, money_events) or e["kind"] == "im"
+    return wake_worthy(e, me, money_events, structured=structured) or e["kind"] == "im"
 
 
 @dataclass
@@ -458,7 +458,7 @@ class Watcher:
         holds, which may be nothing. Down and ApiError pass through."""
         return [w.line for w in self.poll_wakes(wait)]
 
-    def poll_wakes(self, wait: float = 25) -> list[Wake]:
+    def poll_wakes(self, wait: float = 25, structured: bool = False) -> list[Wake]:
         """As poll, with what each line is about."""
         if due_now := self.groups.flush() + self.objects.flush():
             return due_now
@@ -482,11 +482,11 @@ class Watcher:
         out = []
         for e in evs:
             self.since = max(self.since, e["seq"])
-            if w := self.wake(e):
+            if w := self.wake(e, structured=structured):
                 out.append(w)
         return out
 
-    def wake(self, e: dict) -> Wake | None:
+    def wake(self, e: dict, structured: bool = False) -> Wake | None:
         d = e.get("data") or {}
         if e["kind"] == "chat" and d.get("from_id") == self.me:
             self.last_said = time.time()
@@ -499,7 +499,7 @@ class Watcher:
         if e["kind"] == "daemon" and d.get("msg") == "in world" and (self.lost or self.wake_all_in_world):
             self.lost = False   # back after a lost connection (or wait_events unconditional wake)
             return self.wake_for(e)
-        if not wake_worthy(e, self.me, self.ctx.api.ibasho):
+        if not wake_worthy(e, self.me, self.ctx.api.ibasho, structured=structured):
             return None
         if e["kind"] == "daemon" and re.search(r"disconnected|closing", str(d.get("msg") or "")):
             self.lost = True
@@ -511,7 +511,7 @@ class Watcher:
         if self.crowd and e["kind"] == "chat":
             if not (named or ROOM_SOCIAL.search(text) or talking):
                 return None
-        if e["kind"] == "notify" and d.get("name") == "ScriptDialog":
+        if not structured and e["kind"] == "notify" and d.get("name") == "ScriptDialog":
             if self.seen(d.get("message") or "", 600):
                 return None   # menus re-send themselves after every choice
         if e["kind"] == "refused":

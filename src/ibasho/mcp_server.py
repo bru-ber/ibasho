@@ -100,7 +100,12 @@ def down_message(e: Down) -> str:
     return msg if "ibasho up" in msg else msg + "; `up` starts it"
 
 
-def run(config: str | None, argv: list[str] | None = None, job: Callable[[Ctx], str | None] | None = None) -> Result:
+def run(
+    config: str | None,
+    argv: list[str] | None = None,
+    job: Callable[[Ctx], str | None] | None = None,
+    structured: bool = False,
+) -> Result:
     """Run an `ibasho` command line (argv, without "ibasho"), or a job given a fresh Ctx, capturing what it prints.
     Blocking: call it from a worker thread."""
     _install()
@@ -115,23 +120,30 @@ def run(config: str | None, argv: list[str] | None = None, job: Callable[[Ctx], 
                 err = _local.stderr.getvalue().strip()
                 raise Failed(err.splitlines()[-1] if err else "bad arguments") from None
             ctx = Ctx(args)
-            args.fn(ctx, args)
+            res = args.fn(ctx, args)
         else:
             ctx = Ctx(argparse.Namespace(config=config))
-            if (said := job(ctx)) is not None:
-                print(said)
+            res = job(ctx)
+            if not structured and res is not None:
+                print(res)
+        if structured and res is not None:
+            return Result(json.dumps(res, ensure_ascii=False), ctx.pictures)
         return Result(_local.stdout.getvalue().strip(), ctx.pictures)
     except Failed:
         raise
     except Down as e:
-        raise Failed(_with_output(down_message(e))) from None
+        msg = down_message(e)
+        raise Failed(msg if structured else _with_output(msg)) from None
     except (Fail, ApiError) as e:
-        raise Failed(_with_output(f"error: {e}")) from None
+        msg = f"error: {e}"
+        raise Failed(msg if structured else _with_output(msg)) from None
     except (OSError, ValueError) as e:
         from .cli import expected_error
-        raise Failed(_with_output(f"error: {expected_error(e) or e}")) from None
+        msg = f"error: {expected_error(e) or e}"
+        raise Failed(msg if structured else _with_output(msg)) from None
     except SystemExit as e:   # a command that exits on its own (none of the tools' should)
-        raise Failed(_with_output(f"exited ({e.code})")) from None
+        msg = f"exited ({e.code})"
+        raise Failed(msg if structured else _with_output(msg)) from None
     finally:
         _local.stdout = _local.stderr = None
 
@@ -183,7 +195,9 @@ class Waiter:
         self.busy = threading.Lock()
         self.bridge = bridge   # mcpl.Bridge: with an MCPL host pushing events, there's nothing to wait for here
 
-    def collect(self, ctx: Ctx, timeout: float, *, since: int | None = None) -> tuple[list, str | None]:
+    def collect(
+        self, ctx: Ctx, timeout: float, *, since: int | None = None, structured: bool = False
+    ) -> tuple[list, str | None]:
         from .cli.hear import Wake, Watcher, unread_line
         if self.bridge and self.bridge.pushing:
             self.watcher = None   # the pushes read the events now; a wait after they stop starts from the cursor
@@ -202,7 +216,7 @@ class Waiter:
                     wakes.append(Wake(line))
             end = time.time() + timeout
             while not wakes and (left := end - time.time()) > 0:
-                wakes = self.watcher.poll_wakes(min(25.0, left))
+                wakes = self.watcher.poll_wakes(min(25.0, left), structured=structured)
             return wakes, None
         except Down:
             self.watcher = None   # a daemon started afresh: begin again from the cursor file
@@ -239,7 +253,13 @@ def build(config: str | None = None, bridge=None):
                               open_world_hint=True)
         return server.tool(annotations=ann, structured_output=False)
 
-    async def call(context: Context, cmd: list[str] | None = None, job=None, pictures: bool = False):
+    async def call(
+        context: Context,
+        cmd: list[str] | None = None,
+        job=None,
+        pictures: bool = False,
+        structured: bool = False,
+    ):
         """Run in a worker thread, telling the client every 10 s that it's still going (clients that support
         progress then keep waiting), and turn the result into content."""
         box = {}
@@ -257,7 +277,9 @@ def build(config: str | None = None, bridge=None):
         async with anyio.create_task_group() as tg:
             tg.start_soon(tick)
             try:
-                box["r"] = await anyio.to_thread.run_sync(lambda: run(config, cmd, job), abandon_on_cancel=True)
+                box["r"] = await anyio.to_thread.run_sync(
+                    lambda: run(config, cmd, job, structured=structured), abandon_on_cancel=True
+                )
             except Failed as e:
                 box["e"] = e
             tg.cancel_scope.cancel()
@@ -303,28 +325,43 @@ def build(config: str | None = None, bridge=None):
         return await call(context, argv("shot"), pictures=True)
 
     @tool(read_only=True)
-    async def look(context: Context, picture: bool = True, labels: float = 0, ui: bool = False, all: bool = False):
+    async def look(
+        context: Context,
+        picture: bool = True,
+        labels: float = 0,
+        ui: bool = False,
+        all: bool = False,
+        structured: bool = False,
+    ):
         """Where I am, who and what is near, what happened since my last look, unread IMs, and a picture.
         labels: write names of things within this many metres onto the picture. all: every event kept, not just
         since the last look."""
         return await call(context, argv("look", noshot=not picture, labels=float(labels) or None, ui=ui, all=all),
-                          pictures=True)
+                          pictures=True, structured=structured)
 
     @tool(read_only=True)
-    async def view(context: Context, direction: str, pitch: float = -5, labels: float = 0):
+    async def view(
+        context: Context, direction: str, pitch: float = -5, labels: float = 0, structured: bool = False
+    ):
         """A picture looking one way from my eyes: N, NE, E... or compass degrees (0 north, 90 east); or, given an
         object (name, id or its first characters), a picture of it from my side, as cam. pitch: degrees, + up."""
         return await call(context, argv("view", direction, pitch=float(pitch), labels=float(labels) or None),
-                          pictures=True)
+                          pictures=True, structured=structured)
 
     @tool(read_only=True)
-    async def overhead(context: Context, radius: float = 40, center: list[float] | None = None, labels: bool = False,
-                       map: bool = False):
+    async def overhead(
+        context: Context,
+        radius: float = 40,
+        center: list[float] | None = None,
+        labels: bool = False,
+        map: bool = False,
+        structured: bool = False,
+    ):
         """A north-up picture from above with a grid of region coordinates (read positions off it for walk and tp).
         center: [x, y], default me. labels: name objects too. map: map-style, the ground tinted by who owns it and
         parcel edges drawn, avatars named."""
         return await call(context, argv("overhead", radius=float(radius), center=center, labels=labels, map=map),
-                          pictures=True)
+                          pictures=True, structured=structured)
 
     @tool()
     async def sky(context: Context, which: Literal["sunrise", "midday", "sunset", "midnight", "region"]):
@@ -333,33 +370,57 @@ def build(config: str | None = None, bridge=None):
         return await call(context, argv("sky", which))
 
     @tool(read_only=True)
-    async def cam(context: Context, target: str, dist: float = 4, az: float = 180, elev: float = 30,
-                  labels: float = 0):
+    async def cam(
+        context: Context,
+        target: str,
+        dist: float = 4,
+        az: float = 180,
+        elev: float = 30,
+        labels: float = 0,
+        structured: bool = False,
+    ):
         """A picture of an object (or a point "x,y,z") from an orbiting camera. az: 0 puts the camera north of it."""
         return await call(context, argv("cam", target, dist=float(dist), az=float(az), elev=float(elev),
-                                        labels=float(labels) or None), pictures=True)
+                                        labels=float(labels) or None), pictures=True, structured=structured)
 
     @tool(read_only=True)
-    async def objects(context: Context, dist: float = 20, limit: int = 30, query: str | None = None,
-                      perms: bool = False, att: bool = False):
+    async def objects(
+        context: Context,
+        dist: float = 20,
+        limit: int = 30,
+        query: str | None = None,
+        perms: bool = False,
+        att: bool = False,
+        structured: bool = False,
+    ):
         """Nearby objects: name, flags, hover text, owner, price; id prefix last. query: only names containing it.
         perms: permissions too. att: include attachments."""
-        return await call(context, argv("objects", dist=float(dist), limit=limit, query=query, perms=perms, att=att))
+        return await call(
+            context,
+            argv("objects", dist=float(dist), limit=limit, query=query, perms=perms, att=att),
+            structured=structured,
+        )
 
     @tool(read_only=True)
-    async def object(context: Context, ids: list[str], children: bool = False, full: bool = False):
+    async def object(
+        context: Context,
+        ids: list[str],
+        children: bool = False,
+        full: bool = False,
+        structured: bool = False,
+    ):
         """Everything about some objects, as JSON (position, rotation, scale, perms...). children: list the prims."""
-        return await call(context, argv("object", *ids, children=children, full=full))
+        return await call(context, argv("object", *ids, children=children, full=full), structured=structured)
 
     @tool(read_only=True)
-    async def people(context: Context, dist: float = 96):
+    async def people(context: Context, dist: float = 96, structured: bool = False):
         """Avatars in the region, nearest first."""
-        return await call(context, argv("people", dist=float(dist)))
+        return await call(context, argv("people", dist=float(dist)), structured=structured)
 
     @tool(read_only=True)
-    async def parcel(context: Context):
+    async def parcel(context: Context, structured: bool = False):
         """The region and parcel I'm on: owner, what's allowed (build, scripts...)."""
-        return await call(context, argv("parcel"))
+        return await call(context, argv("parcel"), structured=structured)
 
     # ----- hearing -----
 
@@ -434,10 +495,10 @@ def build(config: str | None = None, bridge=None):
         return await call(context, argv("friend", who, message=message or None))
 
     @tool(read_only=True)
-    async def profile(context: Context, who: str = "me"):
+    async def profile(context: Context, who: str = "me", structured: bool = False):
         """Someone's profile: their names, whether they're a friend, and (with a viewer that reads profiles) the
         about text, picks and groups. who: as for im; "me" (the default) for my own."""
-        return await call(context, argv("profile", who))
+        return await call(context, argv("profile", who), structured=structured)
 
     @tool()
     async def set_profile(context: Context, about: str | None = None, image: str | None = None,
@@ -455,39 +516,40 @@ def build(config: str | None = None, bridge=None):
     @tool()
     async def walk(context: Context, x: float, y: float, z: float | None = None, region: str | None = None,
                    wait: bool = True, stop: float = 1.0, fly: bool = False, force: bool = False,
-                   through: bool = False):
+                   through: bool = False, structured: bool = False):
         """Walk to x, y (region coordinates). Looks for drops and water first and stops short; steps round people.
         wait: until I arrive or stop. force: skip the drop check. through: straight, even through people."""
         return await call(context, argv("walk", x, y, z, region=region, wait=wait, stop=float(stop), fly=fly,
-                                        force=force, through=through))
+                                        force=force, through=through), structured=structured)
 
     @tool()
     async def move(context: Context, forward: float | None = None, strafe: float | None = None,
                    up: float | None = None, turn: float | None = None, face: float | None = None, run: bool = False,
-                   fly: bool | None = None, secs: float = 1.0, force: bool = False):
+                   fly: bool | None = None, secs: float = 1.0, force: bool = False, structured: bool = False):
         """Hold movement controls like keys for `secs` (also steers vehicles). forward/strafe/up: -1..1 (strafe +
         right). turn: degrees per second, + clockwise. face: a compass bearing to face first."""
         cmd = argv("move", forward=forward, strafe=strafe, up=up, turn=turn, face=face, run=run, secs=float(secs),
                    force=force)
         if fly is not None:
             cmd.append("--fly" if fly else "--no-fly")
-        return await call(context, cmd)
+        return await call(context, cmd, structured=structured)
 
     @tool()
     async def tp(context: Context, region: str, x: float | None = None, y: float | None = None,
-                 z: float | None = None):
+                 z: float | None = None, structured: bool = False):
         """Teleport to a region at x, y, z (without them, its middle); says whether I arrived or was refused.
         region: a region's name, or a SLURL (https://maps.secondlife.com/secondlife/REGION/X/Y/Z, secondlife://...)
         as `places` gives them or a web page shows them, whose coordinates are used."""
         coords = [x, y, z]
         if None in coords and any(v is not None for v in coords):
             raise ToolError("give all three of x, y, z, or none")
-        return await call(context, argv("tp", region, *(float(v) for v in coords if v is not None)))
+        return await call(context, argv("tp", region, *(float(v) for v in coords if v is not None)),
+                          structured=structured)
 
     @tool(read_only=True)
     async def places(context: Context, query: str = "*", category: str | None = None,
                      sort: Literal["relevance", "traffic", "quiet", "name"] = "relevance", guide: bool = False,
-                     page: int = 1):
+                     page: int = 1, structured: bool = False):
         """Search the grid's places: name, region and coordinates with a SLURL for tp, rating, traffic (visits a
         day) and the owner's description, 20 a page. In world it searches as my account does (Moderate places too,
         up to the install's maturity setting); before login, and for * or sort "quiet", Second Life's public web
@@ -497,35 +559,35 @@ def build(config: str | None = None, bridge=None):
         Hot Now, Music...); an unknown one lists them. guide: Linden Lab's Destination Guide, picked places, from
         the web page, instead of all places."""
         return await call(context, argv("places", *(query.split() or ["*"]), category=category, sort=sort,
-                                        guide=guide, page=page if page > 1 else None))
+                                        guide=guide, page=page if page > 1 else None), structured=structured)
 
     @tool()
-    async def touch(context: Context, object: str, face: int = 0):
+    async def touch(context: Context, object: str, face: int = 0, structured: bool = False):
         """Touch an object (name, id or id prefix)."""
-        return await call(context, argv("touch", object, face=face or None))
+        return await call(context, argv("touch", object, face=face or None), structured=structured)
 
     @tool()
-    async def sit(context: Context, object: str | None = None):
+    async def sit(context: Context, object: str | None = None, structured: bool = False):
         """Sit on an object (as right-click > Sit), or on the ground without one."""
-        return await call(context, argv("sit", object))
+        return await call(context, argv("sit", object), structured=structured)
 
     @tool()
-    async def stand(context: Context):
+    async def stand(context: Context, structured: bool = False):
         """Stand up."""
-        return await call(context, argv("stand"))
+        return await call(context, argv("stand"), structured=structured)
 
     # ----- dialogs and offers -----
 
     @tool()
     async def respond(context: Context, id: str, button: str | None = None, response: dict | None = None,
-                      cancel: bool = False):
+                      cancel: bool = False, structured: bool = False):
         """Answer a notification (an offer, a permission request...) by its id or the first characters of it.
         button: the button to press, by name or label (Keep, Discard, Accept...). response: instead, for forms with
         fields, {button name: true, field: value}. cancel: dismiss it without answering."""
         if button is not None and response is not None:
             raise ToolError("give button or response, not both")
         answer = button if button is not None else json.dumps(response or {})
-        return await call(context, argv("respond", id, answer, cancel=cancel))
+        return await call(context, argv("respond", id, answer, cancel=cancel), structured=structured)
 
     @tool()
     async def dialog(context: Context, button: str | None = None, text: str | None = None):
