@@ -54,6 +54,9 @@ class Place:
     category: str = ""
     traffic: int | None = None
     description: str = ""
+    id: str = ""
+    global_pos: tuple[float, float, float] | None = None
+    pos_is_default: bool = False
 
     @property
     def slurl(self) -> str:
@@ -269,6 +272,8 @@ def from_viewer(reply: dict, page: int, maturity: str, category_label: str = "",
         if not name:
             continue
         place = Place(kind="parcel", name=name, category=category_label)
+        if isinstance(p.get("id"), str):
+            place.id = p["id"]
         pos = p.get("pos")
         xyz = [_number(v) for v in pos] if isinstance(pos, list) and len(pos) == 3 else []
         region = plain(p["region"]) if isinstance(p.get("region"), str) else ""
@@ -276,6 +281,14 @@ def from_viewer(reply: dict, page: int, maturity: str, category_label: str = "",
             place.region = region
             place.pos = (float(min(max(round(xyz[0]), 0), 256)), float(min(max(round(xyz[1]), 0), 256)),
                          float(min(max(round(xyz[2]), 0), 4096)))
+        else:
+            place.pos_is_default = True
+            if region:
+                place.region = region
+        gpos = p.get("global_pos")
+        gxyz = [_number(v) for v in gpos] if isinstance(gpos, list) and len(gpos) == 3 else []
+        if len(gxyz) == 3 and None not in gxyz:
+            place.global_pos = (gxyz[0], gxyz[1], gxyz[2])
         if p.get("rating") in ("General", "Moderate", "Adult"):
             place.rating = p["rating"]
         if (t := _number(p.get("traffic"))) is not None and not (by_name and t <= 0):

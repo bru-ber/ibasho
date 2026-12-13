@@ -464,3 +464,247 @@ def test_waiter_collect_unifies_plain_and_structured_paths(tmp_path):
     assert struct_push["text"] == plain_push
 
 
+def test_v04a_objects_people_and_object_detail(monkeypatch):
+    from ibasho.cli import see
+
+    oid1 = "11111111-1111-1111-1111-111111111111"
+    oid2 = "22222222-2222-2222-2222-222222222222"
+    own1 = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    own2 = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+    raw_objs = [
+        {"id": oid1, "name": "Lamp", "pos": [10.1234, 20.5678, 30.9], "owner_id": own1},
+        {"id": oid2, "name": "Chair", "pos": [12.0, 22.0, 30.0], "owner_id": own2},
+    ]
+    raw_ppl = [
+        {"id": own1, "display_name": "Alice", "username": "alice.resident", "pos": [1.23, 4.56, 20.0]},
+    ]
+    detail_obj = {
+        "id": oid1,
+        "name": "Lamp",
+        "pos": [10.12345, 20.56789, 30.91234],
+        "local_id": 42,
+        "full": True,
+        "children": [{"id": "33333333-3333-3333-3333-333333333333", "name": "Shade", "pos": [0, 0, 0.5], "scale": [1, 1, 1]}],
+    }
+
+    def fake_op(ns, op, args=None, timeout=15):
+        if (ns, op) == ("IbashoObjects", "nearby"):
+            return {"objects": [dict(o) for o in raw_objs], "timed_out": True}
+        if (ns, op) == ("IbashoObjects", "get"):
+            return {"objects": [dict(detail_obj)], "missing": ["99999999-9999-9999-9999-999999999999"]}
+        if (ns, op) == ("IbashoAgent", "people"):
+            return {"people": [dict(p) for p in raw_ppl]}
+        raise AssertionError((ns, op))
+
+    monkeypatch.setattr(
+        see,
+        "names",
+        lambda ctx, ids: {
+            own1: {"display_name": "Alice", "username": "alice.resident"},
+            own2: {"display_name": "Bob", "username": "bob.resident"},
+        },
+    )
+    ctx = types.SimpleNamespace(api=types.SimpleNamespace(ibasho=True, op=fake_op))
+
+    objs_res = see.objects(ctx, argparse.Namespace(dist=20, limit=30, words=None, query=None, perms=False, att=False, timeout=4))
+    assert objs_res["position_frame"] == "object_region"
+    assert objs_res["region"] is None
+    assert objs_res["timed_out"] is True
+    assert [o["id"] for o in objs_res["objects"]] == [oid1, oid2]
+    assert set(objs_res["owners"].keys()) == {own1, own2}
+
+    ppl_res = see.people(ctx, argparse.Namespace(dist=96))
+    assert ppl_res["position_frame"] == "agent"
+    assert ppl_res["people"][0]["id"] == own1
+    assert ppl_res["people"][0]["display_name"] == "Alice"
+    assert ppl_res["people"][0]["username"] == "alice.resident"
+
+    monkeypatch.setattr(see, "rid", lambda ctx, i: i)
+    det_res = see.object_(ctx, argparse.Namespace(ids=[oid1], children=True, full=True))
+    assert det_res["position_frame"] == "object_region"
+    assert det_res["region"] is None
+    assert det_res["missing"] == ["99999999-9999-9999-9999-999999999999"]
+    assert det_res["objects"][0]["pos"] == [10.12345, 20.56789, 30.91234]
+    assert det_res["objects"][0]["local_id"] == 42
+    assert det_res["objects"][0]["full"] is True
+    assert len(det_res["objects"][0]["children"]) == 1
+
+
+def test_v04a_physical_actions_and_refusal(monkeypatch):
+    import pytest
+    from ibasho.cli import act
+    from ibasho.cli.common import Fail
+
+    oid = "11111111-1111-1111-1111-111111111111"
+    nid = "44444444-4444-4444-4444-444444444444"
+    monkeypatch.setattr(act, "rid", lambda ctx, i: oid)
+    posted = []
+    events_seq = [
+        [],
+        [{"seq": 2, "kind": "notify", "data": {"name": "CantSitTooFar", "message": "Too far"}}],
+    ]
+    api = types.SimpleNamespace(
+        seq=lambda: 1,
+        post=lambda mod, op, args=None: posted.append((mod, op, args)),
+        cmd=lambda mod, op, args=None, timeout=15: {"ok": True},
+        events=lambda since, wait=1, kinds=None: events_seq.pop(0) if events_seq else [],
+        recent=lambda kinds=None: [{"seq": 1, "kind": "notify", "data": {"id": nid, "name": "ScriptDialog", "form": [{"type": "button", "name": "Yes", "text": "Yes"}]}}],
+    )
+    ctx = types.SimpleNamespace(api=api)
+
+    t_res = act.touch(ctx, argparse.Namespace(id=oid, face=2))
+    assert t_res == {"submitted": True, "object_id": oid, "face": 2, "effect": "unknown"}
+
+    s_res = act.sit(ctx, argparse.Namespace(id=oid))
+    assert s_res == {"submitted": True, "object_id": oid, "ground": False, "effect": "unknown"}
+
+    with pytest.raises(Fail, match="CantSitTooFar"):
+        act.sit(ctx, argparse.Namespace(id=oid))
+
+    st_res = act.stand(ctx, argparse.Namespace())
+    assert st_res == {"submitted": True, "effect": "unknown"}
+
+    r_res = act.respond(ctx, argparse.Namespace(id=nid, answer="Yes", cancel=False))
+    assert r_res["submitted"] is True
+    assert r_res["effect"] == "unknown"
+    assert r_res["pressed"] == ["Yes"]
+
+
+def test_v04a_probe_feet_source_and_move_walk_tp(monkeypatch):
+    from ibasho import probe
+    from ibasho.cli import act
+
+    api_viewer_feet = types.SimpleNamespace(
+        has_op=lambda ns, op: op == "probeGround",
+        op=lambda ns, op, args=None, timeout=10: {"feet": 21.0, "points": [{"terrain": 21.0, "hit": None, "water": None}]},
+    )
+    p1 = probe.ground_profile(api_viewer_feet, [10.0, 10.0, 22.0], 0.0, 1.0, 1.0)
+    assert p1 is not None and p1.feet_source == "viewer"
+
+    api_fallback = types.SimpleNamespace(
+        has_op=lambda ns, op: op == "probeGround",
+        op=lambda ns, op, args=None, timeout=10: {"points": [{"terrain": 21.0, "hit": None, "water": None}]},
+    )
+    p2 = probe.ground_profile(api_fallback, [10.0, 10.0, 22.0], 0.0, 1.0, 1.0)
+    assert p2 is not None and p2.feet_source == "python_fallback"
+
+    p3 = probe.parse_attachment("IBASHO|probe|20.5|1.0:0.0,2.0:X")
+    assert p3.feet_source == "attachment"
+
+    monkeypatch.setattr(act, "need_ibasho", lambda ctx, name: None)
+    monkeypatch.setattr(act, "_probe_detail", lambda ctx, here, b, dist: (1.0, "drop 2.5 m ahead", {"first_drop": 2.5}))
+    move_api = types.SimpleNamespace(
+        op=lambda ns, op, args=None, timeout=15: (
+            {"pos": [10.0, 10.0, 21.0], "heading": 0.0, "sitting": False}
+            if args.get("secs") == 0.05
+            else {"reason": "done", "secs": args["secs"], "moved": 1.0, "pos": [10.0, 11.0, 21.0], "heading": 0.0}
+        )
+    )
+    m_res = act.move(
+        types.SimpleNamespace(api=move_api),
+        argparse.Namespace(forward=1.0, strafe=None, turn=None, up=None, face=None, run=False, fly=None, secs=2.0, nowait=False, force=False),
+    )
+    assert m_res["requested_secs"] == 2.0
+    assert m_res["secs"] < 2.0
+    assert m_res["probe"]["first_drop"] == 2.5
+
+    tp_api = types.SimpleNamespace(
+        has_op=lambda ns, op: False,
+        seq=lambda: 1,
+        post=lambda mod, op, args=None: None,
+        events=lambda since, wait=2, kinds=None: [],
+    )
+    monkeypatch.setattr(act.time, "time", iter([0.0, 50.0]).__next__)
+    tp_res = act.tp(types.SimpleNamespace(api=tp_api), argparse.Namespace(region="Meadow", x=10.0, y=20.0, z=30.0))
+    assert tp_res["status"] == "timeout"
+    assert tp_res["effect"] == "unknown"
+
+
+def test_v04a_structured_vs_unstructured_error_and_compatibility(monkeypatch):
+    import pytest
+    from ibasho import mcp_server
+    from ibasho.cli import see
+
+    oid = "11111111-1111-1111-1111-111111111111"
+    monkeypatch.setattr(see, "position", lambda ctx: {"region": [10.0, 10.0, 20.0]})
+    monkeypatch.setattr(see, "rid", lambda ctx, s: oid)
+    monkeypatch.setattr(see, "object_pos", lambda ctx, o, s: (15.0, 10.0, 20.0))
+    monkeypatch.setattr(see, "_orbit_shot", lambda *a, **kw: (_ for _ in ()).throw(see.Fail("camera failed")))
+
+    with pytest.raises(mcp_server.Failed) as exc_unstruct:
+        mcp_server.run(None, mcp_server.argv("view", oid), structured=False)
+    assert "looking at 11111111" in str(exc_unstruct.value)
+
+    with pytest.raises(mcp_server.Failed) as exc_struct:
+        mcp_server.run(None, mcp_server.argv("view", oid), structured=True)
+    assert "looking at 11111111" not in str(exc_struct.value)
+    assert "camera failed" in str(exc_struct.value)
+
+
+def test_v04a_dialog_notifications_and_oversized_bounds():
+    from ibasho.cli.hear import Wake, Watcher
+
+    w1 = Wake(
+        "notify ScriptDialog",
+        seq=10,
+        t=1.0,
+        event={
+            "kind": "notify",
+            "seq": 10,
+            "t": 1.0,
+            "data": {
+                "id": "notif-1",
+                "name": "ScriptDialog",
+                "message": "Pick one",
+                "shown_before": True,
+                "replayed": True,
+                "form": [{"type": "button", "name": "A", "enabled": True}],
+            },
+        },
+    )
+    w2 = Wake(
+        "notify ScriptDialog",
+        seq=11,
+        t=2.0,
+        event={
+            "kind": "notify",
+            "seq": 11,
+            "t": 2.0,
+            "data": {
+                "id": "notif-2",
+                "name": "ScriptDialog",
+                "message": "Pick one",
+                "form": [{"type": "button", "name": "A", "enabled": False}],
+            },
+        },
+    )
+    s1 = slai_ext.serialize_wake(w1)
+    s2 = slai_ext.serialize_wake(w2)
+    assert s1["notification_id"] == "notif-1"
+    assert s2["notification_id"] == "notif-2"
+    assert s1["shown_before"] is True
+    assert s1["data"]["form"][0]["enabled"] is True
+    assert s2["data"]["form"][0]["enabled"] is False
+
+    oversized = {f"k{i}": "x" * 200 for i in range(50)}
+    s_big = slai_ext.serialize_wake(
+        Wake("chat", seq=12, t=3.0, event={"kind": "chat", "seq": 12, "t": 3.0, "data": oversized})
+    )
+    assert s_big["data"]["_truncated"] is True
+    assert s_big["data"]["omitted_keys"] == 10
+
+    watcher = object.__new__(Watcher)
+    watcher.me = "me"
+    watcher.me_re = None
+    watcher.last_said = 0.0
+    watcher.crowd = False
+    watcher.lost = False
+    watcher.wake_all_in_world = False
+    watcher.shown = {}
+    watcher.ctx = types.SimpleNamespace(api=types.SimpleNamespace(ibasho=True))
+    watcher.quiet = types.SimpleNamespace(match=lambda e: None)
+    watcher.groups = types.SimpleNamespace(is_group=lambda e: False)
+    watcher.objects = types.SimpleNamespace(is_object_chat=lambda e: False)
+    # In structured=True, both replayed+shown_before and duplicate ScriptDialog text survive
+    assert watcher.wake(w1.event, structured=True) is not None
+    assert watcher.wake(w2.event, structured=True) is not None

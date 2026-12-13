@@ -209,19 +209,37 @@ def probe_hint(ctx: Ctx) -> str:
             "walks can't stop short of ledges or water)")
 
 
-def probe_line(ctx: Ctx, here, bearing, dist):
-    """(distance to keep, message) for a walk or move along bearing, or (None, note) if clear or unknown."""
-    # The viewer's probe takes up to 256 points in one call, so sample finely: the first bad point is then at most
-    # half a metre past the edge, and stopping a metre short of it stays on the near side.
+def _probe_detail(ctx: Ctx, here, bearing, dist):
+    """(keep, note, evidence_dict) for a walk or move along bearing."""
     viewer = probe.available(ctx.api) == "viewer"
     step = 0.5 if viewer else 1.0 if dist <= 10 else 2.0
     prof = probe.ground_profile(ctx.api, here, bearing, dist, step)
     if prof is None:
-        return None, probe_hint(ctx) if not probe.available(ctx.api) else " (probe didn't answer)"
+        note = probe_hint(ctx) if not probe.available(ctx.api) else " (probe didn't answer)"
+        return None, note, {"available": bool(probe.available(ctx.api)), "answered": False, "note": note.strip(" ()")}
     drop = probe.first_drop(prof)
+    ev = {
+        "available": True,
+        "answered": True,
+        "source": prof.source,
+        "feet": prof.feet,
+        "feet_source": prof.feet_source,
+        "bearing_deg": prof.bearing_deg,
+        "sample_distances": prof.sample_distances,
+        "points": prof.raw_points if prof.raw_points is not None else prof.points,
+        "first_drop": drop,
+    }
     if drop is None:
-        return None, ""
-    return max(drop - step - 0.5, 0.0), f"drop or water {drop:.1f} m ahead"
+        return None, "", ev
+    keep = max(drop - step - 0.5, 0.0)
+    ev["keep_m"] = keep
+    return keep, f"drop or water {drop:.1f} m ahead", ev
+
+
+def probe_line(ctx: Ctx, here, bearing, dist):
+    """(distance to keep, message) for a walk or move along bearing, or (None, note) if clear or unknown."""
+    keep, note, _ = _probe_detail(ctx, here, bearing, dist)
+    return keep, note
 
 
 def walk(ctx: Ctx, a):
@@ -237,12 +255,13 @@ def walk(ctx: Ctx, a):
     here = pos["region"]
     span = math.hypot(tx - here[0], ty - here[1])
     note = ""
+    probe_ev = None
     if not (a.force or a.fly or a.region) and span > 1.5:
-        keep, note = probe_line(ctx, here, geo.bearing(here, (tx, ty)), min(span, 16.0))
+        keep, note, probe_ev = _probe_detail(ctx, here, geo.bearing(here, (tx, ty)), min(span, 16.0))
         if keep is not None:
             print(f"{note}; stopping {keep:.1f} m along (--force walks anyway)")
             if keep < 0.5:
-                return
+                return {"submitted": False, "reason": "probe_stop", "probe": probe_ev, "effect": "none"}
             tx, ty = here[0] + (tx - here[0]) * keep / span, here[1] + (ty - here[1]) * keep / span
             note = ""
     if not (a.fly or a.region or a.through) and span > 1.5 and api.ibasho:
@@ -270,7 +289,7 @@ def walk(ctx: Ctx, a):
     if not a.wait:
         if note:
             print("walking" + note)
-        return
+        return {"submitted": True, "waited": False, "target": [tx, ty, z], "probe": probe_ev, "effect": "unknown"}
     last, still = None, 0
     for _ in range(120):
         time.sleep(1)
@@ -288,9 +307,19 @@ def walk(ctx: Ctx, a):
     d = math.hypot(p["global"][0] - asked[0], p["global"][1] - asked[1])
     # standing still near the target is arriving (the autopilot ends a little off it, more so after going round
     # someone); only far from it is it stuck (seen as false alarms on Second Life, 2026-11-03)
-    if still >= 3 and d > a.stop + 3:
+    stuck = still >= 3 and d > a.stop + 3
+    if stuck:
         print("stopped short (stuck?)")
     print(f"at {[round(v, 1) for v in p['region']]}, {d:.0f} m from the target{note}")
+    return {
+        "submitted": True,
+        "waited": True,
+        "target": [tx, ty, z],
+        "pos": p["region"],
+        "distance_to_target": d,
+        "stuck": stuck,
+        "probe": probe_ev,
+    }
 
 
 def ahead(ctx: Ctx, a):
@@ -327,17 +356,26 @@ def fmt_where(r: dict) -> str:
 def move(ctx: Ctx, a):
     need_ibasho(ctx, "move")
     api = ctx.api
+    requested_secs = a.secs
+    probe_ev = None
     if (a.forward or 0) > 0 and not a.force and not a.fly and (a.up or 0) <= 0:
         cur = api.op("IbashoAgent", "move", {"secs": 0.05, "wait": True}, timeout=10)
         if not cur.get("sitting"):   # vehicles steer while I sit; don't probe for them
             reach = min(a.secs * (5.5 if a.run else 3.0) * a.forward, 16.0)
             bearing = a.face if a.face is not None else cur.get("heading")
             if reach > 1.0 and bearing is not None:
-                keep, msg = probe_line(ctx, cur["pos"], float(bearing), max(reach, 2.0))
+                keep, msg, probe_ev = _probe_detail(ctx, cur["pos"], float(bearing), max(reach, 2.0))
                 if keep is not None:
                     print(f"{msg}; shortening the move to ~{keep:.1f} m (--force goes anyway)")
                     if keep < 0.5:
-                        return
+                        return {
+                            "submitted": False,
+                            "reason": "probe_stop",
+                            "requested_secs": requested_secs,
+                            "secs": 0.0,
+                            "probe": probe_ev,
+                            "effect": "none",
+                        }
                     a.secs = a.secs * keep / reach
     args = {"secs": a.secs, "wait": not a.nowait}
     for k in ("forward", "strafe", "turn", "up", "face"):
@@ -352,6 +390,15 @@ def move(ctx: Ctx, a):
         print(f"moving for {a.secs:g}s from {fmt_where(r)}")
     else:
         print(f"{r['reason']} after {r['secs']:.1f}s, moved {r['moved']:.1f} m; {fmt_where(r)}")
+    return {
+        "submitted": True,
+        "waited": not a.nowait,
+        "requested_secs": requested_secs,
+        "secs": a.secs,
+        "probe": probe_ev,
+        "result": r,
+        "effect": "unknown" if a.nowait else "observed",
+    }
 
 
 def stop(ctx: Ctx, a):
@@ -404,22 +451,34 @@ def tp(ctx: Ctx, a):
             elif e["kind"] == "notify" and d.get("name") in ("CouldNotTeleportReason", "TeleportFailed"):
                 # a refusal leaves a modal alert that swallows keyboard input; close it
                 api.post("LLNotifications", "cancel", {"uuid": d["id"]})
-                print("refused: " + humanize(ctx, d.get("message") or "").replace("\n", " ")[:200])
-                return
+                msg = humanize(ctx, d.get("message") or "").replace("\n", " ")[:200]
+                print("refused: " + msg)
+                return {
+                    "submitted": True,
+                    "status": "refused",
+                    "region": region,
+                    "pos": [x, y, z],
+                    "reason": d.get("name"),
+                    "message": msg,
+                }
             elif e["kind"] == "teleport" and d.get("success"):
                 time.sleep(2)
                 print("arrived")
-                return
+                return {"submitted": True, "status": "arrived", "region": region, "pos": [x, y, z]}
     print("no result yet (watch for it; a teleport to a name the map doesn't know never starts at all)")
+    return {"submitted": True, "status": "timeout", "region": region, "pos": [x, y, z], "effect": "unknown"}
 
 
 def touch(ctx: Ctx, a):
-    ctx.api.post("LLAgent", "requestTouch", {"obj_uuid": rid(ctx, a.id), "face": a.face})
+    oid = rid(ctx, a.id)
+    ctx.api.post("LLAgent", "requestTouch", {"obj_uuid": oid, "face": a.face})
+    return {"submitted": True, "object_id": oid, "face": a.face, "effect": "unknown"}
 
 
 def sit(ctx: Ctx, a):
     since = ctx.api.seq()
-    r = ctx.api.cmd("LLAgent", "requestSit", {"obj_uuid": rid(ctx, a.id)} if a.id else {}, timeout=15)
+    oid = rid(ctx, a.id) if a.id else None
+    r = ctx.api.cmd("LLAgent", "requestSit", {"obj_uuid": oid} if oid else {}, timeout=15)
     if isinstance(r, dict) and r.get("error"):
         raise Fail(str(r["error"]))
     # The region refuses a sit with a notification (CantSitNoRoom, CantSitTooFar...), not in the request's answer
@@ -431,10 +490,12 @@ def sit(ctx: Ctx, a):
             if str(d.get("name") or "").startswith(("CantSit", "SitFail")):
                 raise Fail(f"the region refused the sit ({d.get('name')}): "
                            + humanize(ctx, str(d.get("message") or "")).replace("\n", " "))
+    return {"submitted": True, "object_id": oid, "ground": oid is None, "effect": "unknown"}
 
 
 def stand(ctx: Ctx, a):
     ctx.api.post("LLAgent", "requestStand")
+    return {"submitted": True, "effect": "unknown"}
 
 
 # ---------- dialogs and offers ----------
@@ -468,7 +529,7 @@ def respond(ctx: Ctx, a):
     if a.cancel:
         ctx.api.post("LLNotifications", "cancel", {"uuid": nid})
         print(f"dismissed {what}")
-        return
+        return {"submitted": True, "action": "cancel", "notification_id": nid, "name": what, "effect": "unknown"}
     answer = "{}" if a.answer is None else a.answer
     try:
         resp = json.loads(answer)
@@ -488,6 +549,15 @@ def respond(ctx: Ctx, a):
     ctx.api.post("LLNotifications", "respond", {"uuid": nid, "response": resp})
     pressed = [k for k, v in resp.items() if v is True]
     print(f"answered {what}" + (f": {', '.join(pressed)}" if pressed else ""))
+    return {
+        "submitted": True,
+        "action": "respond",
+        "notification_id": nid,
+        "name": what,
+        "response": resp,
+        "pressed": pressed,
+        "effect": "unknown",
+    }
 
 
 def latest_dialog(ctx: Ctx, textbox: bool = False) -> dict:

@@ -75,6 +75,11 @@ def _bound_json_value(value: Any, *, max_str: int = 1024, depth: int = 0) -> Any
     return str(value)[:max_str]
 
 
+def serialize_structured(data: Any) -> str:
+    """Serialize structured tool output as JSON."""
+    return json.dumps(data, ensure_ascii=False)
+
+
 def serialize_wake(wake: Any) -> dict[str, Any]:
     """Serialize a ``cli.hear.Wake`` into structured metadata alongside text."""
     line = str(getattr(wake, "line", "") or "")
@@ -105,6 +110,7 @@ def serialize_wake(wake: Any) -> dict[str, Any]:
     direction = raw_data.get("dir") or raw_data.get("direction")
     notification_id = raw_data.get("id") if kind == "notify" else None
     replay = bool(raw_data.get("replayed"))
+    shown_before = bool(raw_data.get("shown_before")) if kind == "notify" else False
 
     raw_seq = getattr(wake, "seq", None)
     seq = raw_seq if (raw_seq not in (None, 0) or event or digest) else None
@@ -118,10 +124,17 @@ def serialize_wake(wake: Any) -> dict[str, Any]:
         if field in raw_data and raw_data[field] not in (None, ""):
             sender[field] = _bound_json_value(raw_data[field], max_str=256)
 
-    bounded_data = _bound_json_value(raw_data)
-    serialized_data = json.dumps(bounded_data, ensure_ascii=False, separators=(",", ":"))
-    if len(serialized_data.encode("utf-8")) > _MAX_DATA_BYTES:
-        bounded_data = {"_truncated": True, "keys": sorted(str(k) for k in raw_data)[:40]}
+    if kind == "notify":
+        bounded_data = dict(raw_data)
+    else:
+        bounded_data = _bound_json_value(raw_data)
+        serialized_data = json.dumps(bounded_data, ensure_ascii=False, separators=(",", ":"))
+        if len(serialized_data.encode("utf-8")) > _MAX_DATA_BYTES:
+            bounded_data = {
+                "_truncated": True,
+                "omitted_keys": max(0, len(raw_data) - 40),
+                "keys": sorted(str(k) for k in raw_data)[:40],
+            }
 
     return {
         "text": line,
@@ -134,6 +147,7 @@ def serialize_wake(wake: Any) -> dict[str, Any]:
         "direction": str(direction) if direction not in (None, "") else None,
         "notification_id": str(notification_id) if notification_id not in (None, "") else None,
         "replay": replay,
+        "shown_before": shown_before,
         "sender": sender,
         "data": bounded_data,
     }
@@ -141,7 +155,7 @@ def serialize_wake(wake: Any) -> dict[str, Any]:
 
 def wait_structured(waiter: Any, ctx: Any, timeout: float, since: int | None = None) -> str:
     """Format collected ``Waiter`` wakes as structured JSON alongside plain text."""
-    wakes, push_msg = waiter.collect(ctx, timeout, since=since)
+    wakes, push_msg = waiter.collect(ctx, timeout, since=since, structured=True)
     if push_msg is not None:
         return json.dumps({"v": 1, "quiet": True, "text": push_msg, "events": []}, ensure_ascii=False)
     events = [serialize_wake(w) for w in wakes]
