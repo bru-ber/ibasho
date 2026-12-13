@@ -133,22 +133,25 @@ def run(
         raise
     except Down as e:
         msg = down_message(e)
-        raise Failed(msg if structured else _with_output(msg)) from None
+        raise Failed(_with_output(msg, ctx, structured)) from None
     except (Fail, ApiError) as e:
         msg = f"error: {e}"
-        raise Failed(msg if structured else _with_output(msg)) from None
+        raise Failed(_with_output(msg, ctx, structured)) from None
     except (OSError, ValueError) as e:
         from .cli import expected_error
         msg = f"error: {expected_error(e) or e}"
-        raise Failed(msg if structured else _with_output(msg)) from None
+        raise Failed(_with_output(msg, ctx, structured)) from None
     except SystemExit as e:   # a command that exits on its own (none of the tools' should)
         msg = f"exited ({e.code})"
-        raise Failed(msg if structured else _with_output(msg)) from None
+        raise Failed(_with_output(msg, ctx, structured)) from None
     finally:
         _local.stdout = _local.stderr = None
 
 
-def _with_output(err: str) -> str:
+def _with_output(err: str, ctx: Ctx | None, structured: bool) -> str:
+    if structured:
+        shot = getattr(ctx, "last_shot", None)
+        return json.dumps({"error": err, **shot}, ensure_ascii=False) if shot else err
     out = (_local.stdout.getvalue().strip() if _local.stdout is not None else "")
     return f"{out}\n{err}" if out else err
 

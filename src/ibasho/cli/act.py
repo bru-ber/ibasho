@@ -220,17 +220,18 @@ def probe_line(ctx: Ctx, here, bearing, dist):
     drop = probe.first_drop(prof)
     ev = {
         "available": True,
-        "answered": True,
+        "answered": prof.source == "attachment" or isinstance(prof.raw_points, list),
         "source": prof.source,
         "feet": prof.feet,
         "feet_source": prof.feet_source,
         "bearing_deg": prof.bearing_deg,
         "sample_distances": prof.sample_distances,
         "sample_points": prof.sample_points,
-        "raw_points": prof.raw_points,
         "relative_points": [list(pt) for pt in prof.points],
         "first_drop": drop,
     }
+    if prof.raw_points is not ...:
+        ev["raw_points"] = prof.raw_points
     if drop is None:
         return None, "", ev
     keep = max(drop - step - 0.5, 0.0)
@@ -394,6 +395,7 @@ def move(ctx: Ctx, a):
     need_ibasho(ctx, "move")
     api = ctx.api
     requested_secs = a.secs
+    controls = {k: getattr(a, k) for k in ("forward", "strafe", "turn", "up", "face", "run", "fly")}
     probe_ev = None
     if (a.forward or 0) > 0 and not a.force and not a.fly and (a.up or 0) <= 0:
         cur = api.op("IbashoAgent", "move", {"secs": 0.05, "wait": True}, timeout=10)
@@ -408,6 +410,7 @@ def move(ctx: Ctx, a):
                         return {
                             "submitted": False,
                             "reason": "probe_stop",
+                            "requested_controls": controls,
                             "requested_secs": requested_secs,
                             "secs": 0.0,
                             "probe": probe_ev,
@@ -415,13 +418,9 @@ def move(ctx: Ctx, a):
                         }
                     a.secs = a.secs * keep / reach
     args = {"secs": a.secs, "wait": not a.nowait}
-    for k in ("forward", "strafe", "turn", "up", "face"):
-        if getattr(a, k) is not None:
-            args[k] = getattr(a, k)
-    if a.run:
-        args["run"] = True
-    if a.fly is not None:
-        args["fly"] = a.fly
+    for k, v in controls.items():
+        if v is not None and (k != "run" or v):
+            args[k] = v
     r = api.op("IbashoAgent", "move", args, timeout=a.secs + 15)
     if a.nowait:
         print(f"moving for {a.secs:g}s from {fmt_where(r)}")
@@ -430,6 +429,7 @@ def move(ctx: Ctx, a):
     return {
         "submitted": True,
         "waited": not a.nowait,
+        "requested_controls": controls,
         "requested_secs": requested_secs,
         "secs": a.secs,
         "probe": probe_ev,
@@ -497,7 +497,7 @@ def tp(ctx: Ctx, a):
                     "submitted": True,
                     "status": "refused",
                     "region": region,
-                    "pos": [x, y, z],
+                    "destination_pos": [x, y, z],
                     "reason": d.get("name"),
                     "message": msg,
                     "timed_out": False,
@@ -512,7 +512,7 @@ def tp(ctx: Ctx, a):
                         "submitted": True,
                         "status": "arrived",
                         "region": region,
-                        "pos": [x, y, z],
+                        "destination_pos": [x, y, z],
                         "timed_out": False,
                         "events": observed_events,
                     }
@@ -521,7 +521,7 @@ def tp(ctx: Ctx, a):
         "submitted": True,
         "status": "timeout",
         "region": region,
-        "pos": [x, y, z],
+        "destination_pos": [x, y, z],
         "timed_out": True,
         "events": observed_events,
         "effect": "unknown",
@@ -549,7 +549,7 @@ def sit(ctx: Ctx, a):
             if str(d.get("name") or "").startswith(("CantSit", "SitFail")):
                 raise Fail(f"the region refused the sit ({d.get('name')}): "
                            + humanize(ctx, str(d.get("message") or "")).replace("\n", " "))
-    return {"submitted": True, "object_id": oid, "ground": oid is None, "effect": "unknown"}
+    return {"submitted": True, "object_id": oid, "ground": oid is None, "result": r, "effect": "unknown"}
 
 
 def stand(ctx: Ctx, a):

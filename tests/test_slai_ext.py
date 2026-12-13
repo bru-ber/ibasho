@@ -120,7 +120,7 @@ def test_mcp_pose_has_no_arguments_and_returns_only_json_text(monkeypatch):
     import pytest
 
     pytest.importorskip("mcp")
-    from mcp.shared.memory import create_connected_server_and_client_session
+    from mcp import Client
 
     from ibasho import mcp_server
 
@@ -129,7 +129,7 @@ def test_mcp_pose_has_no_arguments_and_returns_only_json_text(monkeypatch):
 
     async def exercise():
         server = mcp_server.build()
-        async with create_connected_server_and_client_session(server._mcp_server) as client:
+        async with Client(server) as client:
             tools = await client.list_tools()
             pose = next(tool for tool in tools.tools if tool.name == "pose")
             assert pose.annotations.read_only_hint is True
@@ -205,13 +205,13 @@ def test_watcher_wake_all_in_world_unconditional(world_connected):
 
 def test_mcp_status_json_and_wait_events_structured(world_connected):
     w = world_connected
-    from mcp.shared.memory import create_connected_server_and_client_session
+    from mcp import Client
 
     from ibasho import mcp_server
 
     async def exercise():
         server = mcp_server.build(config=str(w.cfg.path))
-        async with create_connected_server_and_client_session(server._mcp_server) as client:
+        async with Client(server) as client:
             st_res = await client.call_tool("status", {"json": True})
             st_text = "\n".join(b.text for b in st_res.content if getattr(b, "type", "") == "text")
             st_obj = json.loads(st_text)
@@ -557,7 +557,7 @@ def test_v04a_physical_actions_and_refusal(monkeypatch):
 
     monkeypatch.setattr(act.time, "time", iter([0.0, 0.5, 5.0, 10.0, 10.5]).__next__)
     s_res = act.sit(ctx, argparse.Namespace(id=oid))
-    assert s_res == {"submitted": True, "object_id": oid, "ground": False, "effect": "unknown"}
+    assert s_res == {"submitted": True, "object_id": oid, "ground": False, "result": {"ok": True}, "effect": "unknown"}
 
     with pytest.raises(Fail, match="CantSitTooFar"):
         act.sit(ctx, argparse.Namespace(id=oid))
@@ -628,8 +628,17 @@ def test_v04a_probe_feet_source_and_move_walk_tp(monkeypatch):
         argparse.Namespace(forward=1.0, strafe=None, turn=None, up=None, face=None, run=False, fly=None, secs=2.0, nowait=False, force=False),
     )
     assert m_res["requested_secs"] == 2.0
+    assert m_res["requested_controls"] == {"forward": 1.0, "strafe": None, "turn": None, "up": None,
+                                             "face": None, "run": False, "fly": None}
     assert m_res["secs"] < 2.0
     assert m_res["probe"]["first_drop"] == 2.5
+
+    controls = dict(forward=1.0, strafe=0.25, turn=10, up=-0.5, face=270, run=True, fly=False)
+    monkeypatch.setattr(act, "probe_line", lambda *args: (0.0, "drop", {"first_drop": 0.5}))
+    stopped = act.move(types.SimpleNamespace(api=move_api),
+                       argparse.Namespace(**controls, secs=3, nowait=False, force=False))
+    assert stopped["submitted"] is False and stopped["requested_controls"] == controls
+    assert stopped["requested_secs"] == 3 and stopped["secs"] == 0
 
     # walk requested vs adjusted target and 120s timeout while still moving
     monkeypatch.setattr(act.time, "sleep", lambda s: None)
@@ -669,6 +678,29 @@ def test_v04a_probe_feet_source_and_move_walk_tp(monkeypatch):
     assert tp_res["timed_out"] is True
     assert tp_res["effect"] == "unknown"
     assert tp_res["events"] == [neg_tp]
+    assert tp_res["destination_pos"] == [10, 20, 30] and "pos" not in tp_res
+    for status, kind, data in [("arrived", "teleport", {"success": True}),
+                               ("refused", "notify", {"name": "TeleportFailed", "id": "n"})]:
+        tp_events.append([{"seq": 3, "kind": kind, "data": data}])
+        monkeypatch.setattr(act.time, "time", iter([0.0, 1.0]).__next__)
+        receipt = act.tp(types.SimpleNamespace(api=tp_api), argparse.Namespace(region="Meadow", x=10, y=20, z=30))
+        assert receipt["status"] == status and "pos" not in receipt
+        assert receipt["destination_pos"] == [10, 20, 30]
+
+
+def test_v04a_probe_collection_availability():
+    from ibasho.cli import act
+
+    sample = {"terrain": 21, "water": 20, "hit": None}
+    for reply in ({}, {"points": None}, {"points": []}, {"points": [sample]}, {"points": [sample, sample]}):
+        api = types.SimpleNamespace(has_op=lambda *args: True, op=Mock(return_value={"feet": 21, **reply}))
+        keep, _, evidence = act.probe_line(types.SimpleNamespace(api=api), [10, 10, 22], 0, 1)
+        api.op.assert_called_once()
+        assert keep is None and evidence["sample_distances"] == [0.5, 1.0]
+        assert ("raw_points" in evidence) == ("points" in reply)
+        assert evidence.get("raw_points") == reply.get("points")
+        assert evidence["answered"] == (reply.get("points") is not None)
+        assert len(evidence["relative_points"]) == len(reply.get("points") or [])
 
 
 def test_v04a_structured_vs_unstructured_error_and_compatibility(monkeypatch):
@@ -689,12 +721,15 @@ def test_v04a_structured_vs_unstructured_error_and_compatibility(monkeypatch):
     with pytest.raises(mcp_server.Failed) as exc_struct:
         mcp_server.run(None, mcp_server.argv("view", oid), structured=True)
     assert "looking at 11111111" not in str(exc_struct.value)
-    assert "camera failed" in str(exc_struct.value)
+    error = json.loads(str(exc_struct.value))
+    assert "camera failed" in error["error"]
+    assert error["object_id"] == oid and error["target_pos"] == [15, 10, 20]
 
     # _posed_shot returning None does not crash view()
     monkeypatch.setattr(see, "_orbit_shot", lambda *a, **kw: None)
     v_res = see.view(types.SimpleNamespace(api=types.SimpleNamespace(ibasho=True)), argparse.Namespace(dir=oid, pitch=-5.0, labels=0.0))
-    assert v_res == {"mode": "object", "target": oid, "object_id": oid}
+    assert v_res == {"mode": "object", "target": oid, "object_id": oid,
+                     "pre_capture_pos": [10, 10, 20], "target_pos": [15, 10, 20]}
 
 
 def test_v04a_places_profile_look_take_shot_and_exact_respond(tmp_path, capsys, monkeypatch):

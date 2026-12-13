@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+import json
 import sys
 
 import pytest
@@ -280,3 +281,80 @@ async def test_set_profile_and_outfit_are_tools(world):
     r = await call(w, "outfit", name="Casual", library=True, add=True)
     sent = w.viewer.sent("LLAppearance", "wearOutfit")[-1]
     assert sent["folder_name"] == "Casual" and sent["append"] is True
+
+
+async def test_v04a_structured_search_collections(world_connected):
+    w = world_connected
+    oid = "11111111-1111-1111-1111-111111111111"
+    w.viewer.handlers["IbashoAgent", "parcel"] = lambda d: {"region": {"name": "Testplace"}}
+    async with Client(build(str(w.cfg.path))) as client:
+        for expected in (None, []):
+            objects = {} if expected is None else {"objects": []}
+            people = {} if expected is None else {"people": []}
+            w.viewer.handlers["IbashoObjects", "nearby"] = lambda d: objects
+            w.viewer.handlers["IbashoObjects", "get"] = lambda d: objects
+            w.viewer.handlers["IbashoAgent", "people"] = lambda d: people
+            for tool, args, fields in [
+                ("objects", {}, ["objects"]), ("object", {"ids": [oid]}, ["objects"]),
+                ("people", {}, ["people"]), ("look", {"picture": False}, ["objects", "people"]),
+            ]:
+                result = await client.call_tool(tool, {"structured": True, **args})
+                assert not result.is_error, text_of(result)
+                data = json.loads(text_of(result))
+                for field in fields:
+                    assert data[field] == expected
+        partial = {"objects": [{"id": oid}], "timed_out": True}
+        w.viewer.handlers["IbashoObjects", "get"] = lambda d: partial
+        detail = await client.call_tool("object", {"ids": [oid], "structured": True})
+        data = json.loads(text_of(detail))
+        assert data["timed_out"] is True and data["objects"] == partial["objects"]
+
+
+async def test_v04a_notification_revisions_and_permission_refusal(world_connected):
+    w = world_connected
+    since = w.api.seq()
+    nid = "5b9d1ac3-48b3-8ee7-c93f-cd3cff415775"
+    # Trial 2, 8406–8408: enabled was absent initially, then explicitly false twice.
+    original = [{"name": name, "type": "button"} for name in ("Teleport", "Cancel")]
+    disabled = [dict(button, enabled=False) for button in original]
+    forms = [original, disabled, disabled, disabled[::-1], [disabled[0]]]
+    for form in forms:
+        w.emit("IbashoNotify", {"id": nid, "name": "TeleportOffered", "message": "Come over", "form": form})
+    w.until(lambda: len(w.api.events(since, kinds=["notify"])) == len(forms))
+    result = await call(w, "wait_events", since=since, timeout=2, structured=True)
+    events = [e for e in json.loads(text_of(result))["events"] if e["notification_id"] == nid]
+    assert [e["data"]["form"] for e in events] == forms
+    assert len({e["seq"] for e in events}) == len(forms)
+
+    permission = "22222222-2222-2222-2222-222222222222"
+    w.emit("IbashoNotify", {"id": permission, "name": "ScriptQuestion",
+                            "message": "Take Linden dollars (L$) from you",
+                            "form": [{"name": "Yes", "type": "button"}]})
+    w.until(lambda: permission in w.daemon.vstate.notifications)
+    refused = await call(w, "respond", id=permission, button="Yes", structured=True)
+    assert refused.is_error and "permission isn't granted" in text_of(refused)
+    assert not w.viewer.sent("LLNotifications", "respond")
+
+
+async def test_v04a_pre_capture_position_and_failed_view(world_connected):
+    w = world_connected
+    oid = "11111111-1111-1111-1111-111111111111"
+    target = [132.0, 130.0, 22.0]
+    w.viewer.handlers["LLAgent", "getNearbyAvatarsList"] = lambda d: {"result": []}
+    w.viewer.handlers["IbashoObjects", "get"] = lambda d: {"objects": [{"id": oid, "pos": target}]}
+    w.viewer.handlers["LLViewerWindow", "saveSnapshot"] = snapshot
+    w.viewer.handlers["IbashoAgent", "move"] = lambda d: {"heading": 0}
+    for tool, args in [("view", {"direction": oid}), ("view", {"direction": "N"}),
+                       ("overhead", {"center": [120, 120]})]:
+        result = await call(w, tool, structured=True, **args)
+        assert not result.is_error, text_of(result)
+        assert json.loads(text_of(result))["pre_capture_pos"] == [128, 128, 22]
+        assert any(c.type == "image" for c in result.content)
+    w.viewer.handlers["LLViewerWindow", "saveSnapshot"] = lambda d: {"ok": False}
+    failed = await call(w, "view", direction=oid, structured=True)
+    assert failed.is_error and all(c.type == "text" for c in failed.content)
+    assert oid in text_of(failed) and "snapshot failed" in text_of(failed)
+    assert "looking at" not in text_of(failed)
+    assert '"target_pos": [132.0, 130.0, 22.0]' in text_of(failed)
+    assert len(w.viewer.sent("LLAgent", "getPosition")) == 4
+    assert not w.viewer.sent("LLAgent", "getCamera")
