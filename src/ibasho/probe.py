@@ -14,6 +14,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass
+from types import EllipsisType
 
 from .api import Api, ApiError
 
@@ -29,7 +30,7 @@ class Profile:
     bearing_deg: float | None = None
     sample_distances: list[float] | None = None
     sample_points: list[list[float]] | None = None
-    raw_points: list[dict] | None = None
+    raw_points: list[dict | None] | None | EllipsisType = None  # ... if the viewer omitted points
 
 
 def first_drop(profile: Profile, limit: float = 1.5) -> float | None:
@@ -90,9 +91,8 @@ def _viewer(api: Api, here, bearing_deg, dist, step) -> Profile | None:
     else:
         feet = here[2] - 0.9
         feet_source = "python_fallback"
-    raw_pts = r.get("points") or []
     out = []
-    for d, p in zip(ds, raw_pts):
+    for d, p in zip(ds, r.get("points") or []):
         g = _ground(p or {})
         out.append((d, None if g is None else round(g - feet, 2)))
     return Profile(
@@ -103,7 +103,7 @@ def _viewer(api: Api, here, bearing_deg, dist, step) -> Profile | None:
         bearing_deg=bearing_deg,
         sample_distances=ds,
         sample_points=pts,
-        raw_points=[dict(p) if isinstance(p, dict) else {} for p in raw_pts],
+        raw_points=r.get("points", ...),
     )
 
 

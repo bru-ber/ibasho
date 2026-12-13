@@ -134,7 +134,8 @@ def take_shot(ctx: Ctx, noui: bool = False, max_w: int = 1280):
     png = stem.with_suffix(".png")
     im.save(png)
     raw.unlink(missing_ok=True)
-    ctx.last_shot = {"win": list(win), "img": list(im.size), "requested_at": requested_at, "completed_at": completed_at}
+    ctx.last_shot = {**getattr(ctx, "last_shot", {}), "win": list(win), "img": list(im.size),
+                     "requested_at": requested_at, "completed_at": completed_at}
     ctx.state_file("lastshot.json").write_text(json.dumps({"win": list(win), "img": list(im.size)}))
     return png
 
@@ -202,6 +203,7 @@ def shot(ctx: Ctx, a):
 
 def view(ctx: Ctx, a):
     p = position(ctx)["region"]
+    ctx.last_shot = {"pre_capture_pos": p}
     eye = (p[0], p[1], p[2] + 0.7)
     deg = bearing_or_none(a.dir)
     if deg is None:   # an object: look at it as `cam` does, from where I stand
@@ -211,10 +213,11 @@ def view(ctx: Ctx, a):
             raise Fail(f"{a.dir!r} is neither a bearing (N, NE... or degrees: 0 north, 90 east) nor an object here "
                        f"({e})") from None
         tx, ty, tz = object_pos(ctx, oid, a.dir)
+        ctx.last_shot.update(object_id=oid, target_pos=[tx, ty, tz])
         az = geo.bearing((tx, ty), p) if math.hypot(p[0] - tx, p[1] - ty) > 0.5 else 180.0
         print(f"(looking at {short(oid)} from my side, as `cam {short(oid)}` does)")
         shot_info = _orbit_shot(ctx, a, (tx, ty, tz), 4.0, az, 20.0)
-        return {"mode": "object", "target": a.dir, "object_id": oid, **(shot_info or {})}
+        return {"mode": "object", "target": a.dir, **ctx.last_shot, **(shot_info or {})}
     b = math.radians(deg)
     dx, dy = math.sin(b), math.cos(b)
     pitch = math.radians(a.pitch)
@@ -231,7 +234,7 @@ def view(ctx: Ctx, a):
     pos = (eye[0] - back * dx, eye[1] - back * dy, eye[2])
     focus = (eye[0] + 20 * dx * math.cos(pitch), eye[1] + 20 * dy * math.cos(pitch), eye[2] + 20 * math.sin(pitch))
     shot_info = _posed_shot(ctx, a, pos, focus)
-    return {"mode": "bearing", "bearing_deg": deg, "pitch_deg": a.pitch, "back": back, **(shot_info or {})}
+    return {"mode": "bearing", "bearing_deg": deg, "pitch_deg": a.pitch, "back": back, **ctx.last_shot, **(shot_info or {})}
 
 
 def cam(ctx: Ctx, a):
@@ -247,8 +250,10 @@ def cam(ctx: Ctx, a):
     else:
         oid = rid(ctx, a.target)
         tx, ty, tz = object_pos(ctx, oid, a.target)
+    ctx.last_shot = {"object_id": oid, "target_pos": [tx, ty, tz]}
     shot_info = _orbit_shot(ctx, a, (tx, ty, tz), a.dist, a.az, a.elev)
-    return {"released": False, "target": a.target, "object_id": oid, "dist": a.dist, "az": a.az, "elev": a.elev, **(shot_info or {})}
+    return {"released": False, "target": a.target, "dist": a.dist, "az": a.az, "elev": a.elev,
+            **ctx.last_shot, **(shot_info or {})}
 
 
 def object_pos(ctx: Ctx, oid: str, said: str) -> tuple[float, float, float]:
@@ -311,14 +316,9 @@ def _posed_shot(ctx: Ctx, a, pos, focus):
         if a.labels:
             png = labelled(ctx, png, geo.Camera.look_at(pos, focus, fov(ctx), 0, 0), a.labels)
         ctx.picture(png)
-        shot_meta = getattr(ctx, "last_shot", None) or {}
         return {
             "captured": True,
             "path": str(png),
-            "win": shot_meta.get("win"),
-            "img": shot_meta.get("img"),
-            "requested_at": shot_meta.get("requested_at"),
-            "completed_at": shot_meta.get("completed_at"),
             "wait_s": a.wait,
             "keep": bool(a.keep),
             "requested_camera": {"pos": list(pos), "focus": list(focus)},
@@ -335,6 +335,7 @@ def overhead(ctx: Ctx, a):
     from PIL import Image, ImageDraw
     api = ctx.api
     me = position(ctx)["region"]
+    ctx.last_shot = {"pre_capture_pos": me}
     cx, cy = (float(v) for v in a.center.split(",")) if a.center else (me[0], me[1])
     gz = a.z if a.z is not None else me[2] - 0.9
     f = fov(ctx)
@@ -419,14 +420,10 @@ def overhead(ctx: Ctx, a):
         print("avatars: " + "; ".join(shown) if shown else "no avatars in view")
         print(MAP_LEGEND)
     ctx.picture(out)
-    shot_meta = getattr(ctx, "last_shot", None) or {}
     return {
         "captured": True,
         "path": str(out),
-        "win": shot_meta.get("win"),
-        "img": shot_meta.get("img"),
-        "requested_at": shot_meta.get("requested_at"),
-        "completed_at": shot_meta.get("completed_at"),
+        **ctx.last_shot,
         "wait_s": a.wait,
         "radius": a.radius,
         "center": [cx, cy],
@@ -449,8 +446,10 @@ def nearby_objects(ctx: Ctx, dist: float, limit: int, query=None, att=False, tim
 def objects(ctx: Ctx, a):
     if not ctx.api.ibasho:
         r = ctx.api.cmd("LLAgent", "getNearbyObjectsList", {"dist": a.dist})
-        raw_objs = r.get("result", [])
-        for o in raw_objs[:a.limit]:
+        raw_objs = r.get("result")
+        if raw_objs is not None:
+            raw_objs = raw_objs[:a.limit]
+        for o in raw_objs or []:
             print(f"{short(o.get('id'))} at {rounded(o.get('region_pos'), 1)}")
         return {
             "source": "stock",
@@ -460,7 +459,7 @@ def objects(ctx: Ctx, a):
             "dist": a.dist,
             "limit": a.limit,
             "att": bool(a.att),
-            "objects": raw_objs[:a.limit],
+            "objects": raw_objs,
             "missing": [],
             "timed_out": False,
             "owners": {},
@@ -469,9 +468,9 @@ def objects(ctx: Ctx, a):
         raise Fail("give the name to look for once (QUERY or --query)")
     query = a.query or a.words
     r = nearby_objects(ctx, a.dist, a.limit, query, a.att, a.timeout)
-    objs = r.get("objects", [])
-    owners = names(ctx, {o.get("owner_id") for o in objs if o.get("owner_id")})
-    for o in objs:
+    objs = r.get("objects")
+    owners = names(ctx, {o.get("owner_id") for o in (objs or []) if o.get("owner_id")})
+    for o in objs or []:
         print(fmt_obj(o, owners, a.perms))
     if r.get("timed_out"):
         print("(some names still loading)")
@@ -494,8 +493,9 @@ def object_(ctx: Ctx, a):
     need_ibasho(ctx, "object")
     r = ctx.api.op("IbashoObjects", "get", {"ids": [rid(ctx, i) for i in a.ids], "children": a.children,
                                            "full": a.full}, timeout=20)
-    raw_objects = [dict(o) for o in r.get("objects", [])]
-    for o in r.get("objects", []):
+    raw_objects = r.get("objects")
+    for record in raw_objects or []:
+        o = dict(record)
         kids = o.pop("children", [])
         for k in ("local_id", "full"):
             o.pop(k, None)
@@ -508,18 +508,19 @@ def object_(ctx: Ctx, a):
         "position_frame": "object_region",
         "region": None,
         "objects": raw_objects,
+        "timed_out": bool(r.get("timed_out")),
         "missing": r.get("missing", []),
     }
 
 
 def people(ctx: Ctx, a):
     if not ctx.api.ibasho:
-        raw = ctx.api.cmd("LLAgent", "getNearbyAvatarsList", {"dist": a.dist}).get("result", [])
-        for p in raw:
+        raw = ctx.api.cmd("LLAgent", "getNearbyAvatarsList", {"dist": a.dist}).get("result")
+        for p in raw or []:
             print(f"{p.get('name')} {p.get('id')}")
         return {"source": "stock", "position_frame": "agent", "dist": a.dist, "people": raw}
-    raw = ctx.api.op("IbashoAgent", "people", {"dist": a.dist}).get("people", [])
-    for p in raw:
+    raw = ctx.api.op("IbashoAgent", "people", {"dist": a.dist}).get("people")
+    for p in raw or []:
         print(fmt_person(p))
     return {"source": "ibasho", "position_frame": "agent", "dist": a.dist, "people": raw}
 
@@ -682,29 +683,28 @@ def look(ctx: Ctx, a):
         except ApiError:
             pass
     print(f"at {region}{rounded(pos['region'], 1)}")
-    ppl = []
-    objs = []
+    objs = None
     objects_timed_out = False
     objects_missing = []
     owners = {}
     unread = None
     if api.ibasho:
-        ppl = api.op("IbashoAgent", "people", {"dist": 64}).get("people", [])
-        for p in ppl[:12]:
+        ppl = api.op("IbashoAgent", "people", {"dist": 64}).get("people")
+        for p in (ppl or [])[:12]:
             print("avatar", fmt_person(p))
         r = nearby_objects(ctx, 20, 12, timeout=3)
-        objs = r.get("objects", [])
+        objs = r.get("objects")
         objects_timed_out = bool(r.get("timed_out"))
         objects_missing = r.get("missing", [])
-        owners = names(ctx, {o.get("owner_id") for o in objs if o.get("owner_id")})
-        for o in objs:
+        owners = names(ctx, {o.get("owner_id") for o in (objs or []) if o.get("owner_id")})
+        for o in objs or []:
             print("obj", fmt_obj(o, owners))
         if line := unread_line(ctx):
             unread = line
             print(line)
     else:
-        ppl = api.cmd("LLAgent", "getNearbyAvatarsList", {"dist": 64}).get("result", [])
-        for p in ppl:
+        ppl = api.cmd("LLAgent", "getNearbyAvatarsList", {"dist": 64}).get("result")
+        for p in ppl or []:
             print("avatar", p.get("name"), p.get("id"))
     me = (st.get("self") or {}).get("id")
     raw_evs = api.events(since)
