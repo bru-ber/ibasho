@@ -28,8 +28,8 @@ class Profile:
     feet_source: str = ""
     bearing_deg: float | None = None
     sample_distances: list[float] | None = None
+    sample_points: list[list[float]] | None = None
     raw_points: list[dict] | None = None
-    raw_response: dict | str | None = None
 
 
 def first_drop(profile: Profile, limit: float = 1.5) -> float | None:
@@ -102,8 +102,8 @@ def _viewer(api: Api, here, bearing_deg, dist, step) -> Profile | None:
         feet_source=feet_source,
         bearing_deg=bearing_deg,
         sample_distances=ds,
+        sample_points=pts,
         raw_points=[dict(p) if isinstance(p, dict) else {} for p in raw_pts],
-        raw_response=r,
     )
 
 
@@ -138,5 +138,4 @@ def parse_attachment(msg: str) -> Profile:
         "attachment",
         feet_source="attachment",
         sample_distances=[d for d, _ in out],
-        raw_response=msg,
     )

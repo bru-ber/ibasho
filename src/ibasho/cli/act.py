@@ -209,14 +209,14 @@ def probe_hint(ctx: Ctx) -> str:
             "walks can't stop short of ledges or water)")
 
 
-def _probe_detail(ctx: Ctx, here, bearing, dist):
-    """(keep, note, evidence_dict) for a walk or move along bearing."""
-    viewer = probe.available(ctx.api) == "viewer"
-    step = 0.5 if viewer else 1.0 if dist <= 10 else 2.0
+def probe_line(ctx: Ctx, here, bearing, dist):
+    """(distance to keep, message, evidence) for a walk or move along bearing, or (None, note, evidence) if clear or unknown."""
+    src = probe.available(ctx.api)
+    step = 0.5 if src == "viewer" else 1.0 if dist <= 10 else 2.0
     prof = probe.ground_profile(ctx.api, here, bearing, dist, step)
     if prof is None:
-        note = probe_hint(ctx) if not probe.available(ctx.api) else " (probe didn't answer)"
-        return None, note, {"available": bool(probe.available(ctx.api)), "answered": False, "note": note.strip(" ()")}
+        note = probe_hint(ctx) if not src else " (probe didn't answer)"
+        return None, note, {"available": bool(src), "source": src, "answered": False, "note": note.strip(" ()")}
     drop = probe.first_drop(prof)
     ev = {
         "available": True,
@@ -226,7 +226,9 @@ def _probe_detail(ctx: Ctx, here, bearing, dist):
         "feet_source": prof.feet_source,
         "bearing_deg": prof.bearing_deg,
         "sample_distances": prof.sample_distances,
-        "points": prof.raw_points if prof.raw_points is not None else prof.points,
+        "sample_points": prof.sample_points,
+        "raw_points": prof.raw_points,
+        "relative_points": [list(pt) for pt in prof.points],
         "first_drop": drop,
     }
     if drop is None:
@@ -234,12 +236,6 @@ def _probe_detail(ctx: Ctx, here, bearing, dist):
     keep = max(drop - step - 0.5, 0.0)
     ev["keep_m"] = keep
     return keep, f"drop or water {drop:.1f} m ahead", ev
-
-
-def probe_line(ctx: Ctx, here, bearing, dist):
-    """(distance to keep, message) for a walk or move along bearing, or (None, note) if clear or unknown."""
-    keep, note, _ = _probe_detail(ctx, here, bearing, dist)
-    return keep, note
 
 
 def walk(ctx: Ctx, a):
@@ -250,6 +246,7 @@ def walk(ctx: Ctx, a):
     else:
         ox, oy = pos["global"][0] - pos["region"][0], pos["global"][1] - pos["region"][1]
     z = a.z if a.z is not None else pos["global"][2]
+    requested_target = [a.x, a.y, a.z]
     tx, ty = a.x, a.y
     asked = (ox + tx, oy + ty)
     here = pos["region"]
@@ -257,11 +254,23 @@ def walk(ctx: Ctx, a):
     note = ""
     probe_ev = None
     if not (a.force or a.fly or a.region) and span > 1.5:
-        keep, note, probe_ev = _probe_detail(ctx, here, geo.bearing(here, (tx, ty)), min(span, 16.0))
+        keep, note, probe_ev = probe_line(ctx, here, geo.bearing(here, (tx, ty)), min(span, 16.0))
         if keep is not None:
             print(f"{note}; stopping {keep:.1f} m along (--force walks anyway)")
             if keep < 0.5:
-                return {"submitted": False, "reason": "probe_stop", "probe": probe_ev, "effect": "none"}
+                return {
+                    "submitted": False,
+                    "reason": "probe_stop",
+                    "stop_reason": "probe_stop",
+                    "requested_target": requested_target,
+                    "adjusted_target": [tx, ty, z],
+                    "submitted_global": None,
+                    "region": a.region,
+                    "stop_distance": a.stop,
+                    "timed_out": False,
+                    "probe": probe_ev,
+                    "effect": "none",
+                }
             tx, ty = here[0] + (tx - here[0]) * keep / span, here[1] + (ty - here[1]) * keep / span
             note = ""
     if not (a.fly or a.region or a.through) and span > 1.5 and api.ibasho:
@@ -289,12 +298,26 @@ def walk(ctx: Ctx, a):
     if not a.wait:
         if note:
             print("walking" + note)
-        return {"submitted": True, "waited": False, "target": [tx, ty, z], "probe": probe_ev, "effect": "unknown"}
+        return {
+            "submitted": True,
+            "waited": False,
+            "requested_target": requested_target,
+            "adjusted_target": [tx, ty, z],
+            "submitted_global": target,
+            "region": a.region,
+            "stop_distance": a.stop,
+            "timed_out": False,
+            "stop_reason": "unwaited",
+            "probe": probe_ev,
+            "effect": "unknown",
+        }
     last, still = None, 0
+    arrived = False
     for _ in range(120):
         time.sleep(1)
         g = position(ctx)["global"]
         if math.hypot(g[0] - target[0], g[1] - target[1]) <= a.stop + 1.5:
+            arrived = True
             break
         if last and math.hypot(g[0] - last[0], g[1] - last[1]) < 0.2:
             still += 1
@@ -308,13 +331,27 @@ def walk(ctx: Ctx, a):
     # standing still near the target is arriving (the autopilot ends a little off it, more so after going round
     # someone); only far from it is it stuck (seen as false alarms on Second Life, 2026-11-03)
     stuck = still >= 3 and d > a.stop + 3
+    if arrived:
+        stop_reason, timed_out = "arrived", False
+    elif stuck:
+        stop_reason, timed_out = "stuck", False
+    elif still >= 3:
+        stop_reason, timed_out = "still", False
+    else:
+        stop_reason, timed_out = "timeout", True
     if stuck:
         print("stopped short (stuck?)")
     print(f"at {[round(v, 1) for v in p['region']]}, {d:.0f} m from the target{note}")
     return {
         "submitted": True,
         "waited": True,
-        "target": [tx, ty, z],
+        "requested_target": requested_target,
+        "adjusted_target": [tx, ty, z],
+        "submitted_global": target,
+        "region": a.region,
+        "stop_distance": a.stop,
+        "timed_out": timed_out,
+        "stop_reason": stop_reason,
         "pos": p["region"],
         "distance_to_target": d,
         "stuck": stuck,
@@ -364,7 +401,7 @@ def move(ctx: Ctx, a):
             reach = min(a.secs * (5.5 if a.run else 3.0) * a.forward, 16.0)
             bearing = a.face if a.face is not None else cur.get("heading")
             if reach > 1.0 and bearing is not None:
-                keep, msg, probe_ev = _probe_detail(ctx, cur["pos"], float(bearing), max(reach, 2.0))
+                keep, msg, probe_ev = probe_line(ctx, cur["pos"], float(bearing), max(reach, 2.0))
                 if keep is not None:
                     print(f"{msg}; shortening the move to ~{keep:.1f} m (--force goes anyway)")
                     if keep < 0.5:
@@ -441,14 +478,17 @@ def tp(ctx: Ctx, a):
     since = api.seq()
     api.post("LLAgent", "requestTeleport", {"regionname": region, "x": x, "y": y, "z": z,
                                             "skip_confirmation": True})
+    observed_events = []
     end = time.time() + 40
     while time.time() < end:
         for e in api.events(since, wait=2, kinds=["notify", "teleport"]):
             since = max(since, e["seq"])
             d = e["data"]
             if e["kind"] == "notify" and d.get("name") == "TeleportViaSLAPP":
+                observed_events.append(e)
                 api.post("LLNotifications", "respond", {"uuid": d["id"], "response": {"OK_okcancelignore": True}})
             elif e["kind"] == "notify" and d.get("name") in ("CouldNotTeleportReason", "TeleportFailed"):
+                observed_events.append(e)
                 # a refusal leaves a modal alert that swallows keyboard input; close it
                 api.post("LLNotifications", "cancel", {"uuid": d["id"]})
                 msg = humanize(ctx, d.get("message") or "").replace("\n", " ")[:200]
@@ -460,13 +500,32 @@ def tp(ctx: Ctx, a):
                     "pos": [x, y, z],
                     "reason": d.get("name"),
                     "message": msg,
+                    "timed_out": False,
+                    "events": observed_events,
                 }
-            elif e["kind"] == "teleport" and d.get("success"):
-                time.sleep(2)
-                print("arrived")
-                return {"submitted": True, "status": "arrived", "region": region, "pos": [x, y, z]}
+            elif e["kind"] == "teleport":
+                observed_events.append(e)
+                if d.get("success"):
+                    time.sleep(2)
+                    print("arrived")
+                    return {
+                        "submitted": True,
+                        "status": "arrived",
+                        "region": region,
+                        "pos": [x, y, z],
+                        "timed_out": False,
+                        "events": observed_events,
+                    }
     print("no result yet (watch for it; a teleport to a name the map doesn't know never starts at all)")
-    return {"submitted": True, "status": "timeout", "region": region, "pos": [x, y, z], "effect": "unknown"}
+    return {
+        "submitted": True,
+        "status": "timeout",
+        "region": region,
+        "pos": [x, y, z],
+        "timed_out": True,
+        "events": observed_events,
+        "effect": "unknown",
+    }
 
 
 def touch(ctx: Ctx, a):

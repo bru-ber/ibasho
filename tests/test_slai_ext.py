@@ -555,6 +555,7 @@ def test_v04a_physical_actions_and_refusal(monkeypatch):
     t_res = act.touch(ctx, argparse.Namespace(id=oid, face=2))
     assert t_res == {"submitted": True, "object_id": oid, "face": 2, "effect": "unknown"}
 
+    monkeypatch.setattr(act.time, "time", iter([0.0, 0.5, 5.0, 10.0, 10.5]).__next__)
     s_res = act.sit(ctx, argparse.Namespace(id=oid))
     assert s_res == {"submitted": True, "object_id": oid, "ground": False, "effect": "unknown"}
 
@@ -574,12 +575,16 @@ def test_v04a_probe_feet_source_and_move_walk_tp(monkeypatch):
     from ibasho import probe
     from ibasho.cli import act
 
+    assert not hasattr(act, "_probe_detail")
+
     api_viewer_feet = types.SimpleNamespace(
         has_op=lambda ns, op: op == "probeGround",
         op=lambda ns, op, args=None, timeout=10: {"feet": 21.0, "points": [{"terrain": 21.0, "hit": None, "water": None}]},
     )
     p1 = probe.ground_profile(api_viewer_feet, [10.0, 10.0, 22.0], 0.0, 1.0, 1.0)
     assert p1 is not None and p1.feet_source == "viewer"
+    assert not hasattr(p1, "raw_response")
+    assert p1.sample_points == [[10.0, 11.0]]
 
     api_fallback = types.SimpleNamespace(
         has_op=lambda ns, op: op == "probeGround",
@@ -590,9 +595,27 @@ def test_v04a_probe_feet_source_and_move_walk_tp(monkeypatch):
 
     p3 = probe.parse_attachment("IBASHO|probe|20.5|1.0:0.0,2.0:X")
     assert p3.feet_source == "attachment"
+    assert p3.sample_points is None
+
+    # Real probe_line() calls probe.available() once and separates sample_points, raw_points, relative_points
+    avail_calls = 0
+
+    def fake_avail(api):
+        nonlocal avail_calls
+        avail_calls += 1
+        return "viewer"
+
+    monkeypatch.setattr(probe, "available", fake_avail)
+    monkeypatch.setattr(probe, "ground_profile", lambda api, here, b, d, step: p1)
+    keep, note, ev = act.probe_line(types.SimpleNamespace(api=api_viewer_feet), [10.0, 10.0, 22.0], 0.0, 1.0)
+    assert avail_calls == 1
+    assert keep is None and note == ""
+    assert ev["sample_points"] == [[10.0, 11.0]]
+    assert ev["raw_points"] == [{"terrain": 21.0, "hit": None, "water": None}]
+    assert ev["relative_points"] == [[1.0, 0.0]]
 
     monkeypatch.setattr(act, "need_ibasho", lambda ctx, name: None)
-    monkeypatch.setattr(act, "_probe_detail", lambda ctx, here, b, dist: (1.0, "drop 2.5 m ahead", {"first_drop": 2.5}))
+    monkeypatch.setattr(act, "probe_line", lambda ctx, here, b, dist: (1.0, "drop 2.5 m ahead", {"first_drop": 2.5}))
     move_api = types.SimpleNamespace(
         op=lambda ns, op, args=None, timeout=15: (
             {"pos": [10.0, 10.0, 21.0], "heading": 0.0, "sitting": False}
@@ -608,16 +631,44 @@ def test_v04a_probe_feet_source_and_move_walk_tp(monkeypatch):
     assert m_res["secs"] < 2.0
     assert m_res["probe"]["first_drop"] == 2.5
 
+    # walk requested vs adjusted target and 120s timeout while still moving
+    monkeypatch.setattr(act.time, "sleep", lambda s: None)
+    step_i = 0
+
+    def moving_pos(ctx):
+        nonlocal step_i
+        step_i += 1
+        offset = 0.0 if step_i == 1 else (step_i % 2) * 0.5
+        return {"region": [10.0 + offset, 10.0, 20.0], "global": [256010.0 + offset, 256010.0, 20.0]}
+
+    monkeypatch.setattr(act, "position", moving_pos)
+    monkeypatch.setattr(act, "probe_line", lambda ctx, here, b, dist: (5.0, "drop 6.5 m ahead", {"first_drop": 6.5}))
+    w_res = act.walk(
+        types.SimpleNamespace(api=types.SimpleNamespace(ibasho=False, post=lambda *a, **kw: None)),
+        argparse.Namespace(x=30.0, y=10.0, z=None, region=None, wait=True, stop=1.0, fly=False, force=False, through=True),
+    )
+    assert w_res["requested_target"] == [30.0, 10.0, None]
+    assert w_res["adjusted_target"][0] == 15.0
+    assert w_res["submitted_global"][0] == 256015.0
+    assert w_res["stop_distance"] == 1.0
+    assert w_res["timed_out"] is True
+    assert w_res["stop_reason"] == "timeout"
+
+    # tp negative teleport event followed by timeout
+    neg_tp = {"seq": 2, "kind": "teleport", "data": {"success": False, "reason": "agent busy"}}
+    tp_events = [[neg_tp]]
     tp_api = types.SimpleNamespace(
         has_op=lambda ns, op: False,
         seq=lambda: 1,
         post=lambda mod, op, args=None: None,
-        events=lambda since, wait=2, kinds=None: [],
+        events=lambda since, wait=2, kinds=None: tp_events.pop(0) if tp_events else [],
     )
-    monkeypatch.setattr(act.time, "time", iter([0.0, 50.0]).__next__)
+    monkeypatch.setattr(act.time, "time", iter([0.0, 1.0, 50.0]).__next__)
     tp_res = act.tp(types.SimpleNamespace(api=tp_api), argparse.Namespace(region="Meadow", x=10.0, y=20.0, z=30.0))
     assert tp_res["status"] == "timeout"
+    assert tp_res["timed_out"] is True
     assert tp_res["effect"] == "unknown"
+    assert tp_res["events"] == [neg_tp]
 
 
 def test_v04a_structured_vs_unstructured_error_and_compatibility(monkeypatch):
@@ -639,6 +690,172 @@ def test_v04a_structured_vs_unstructured_error_and_compatibility(monkeypatch):
         mcp_server.run(None, mcp_server.argv("view", oid), structured=True)
     assert "looking at 11111111" not in str(exc_struct.value)
     assert "camera failed" in str(exc_struct.value)
+
+    # _posed_shot returning None does not crash view()
+    monkeypatch.setattr(see, "_orbit_shot", lambda *a, **kw: None)
+    v_res = see.view(types.SimpleNamespace(api=types.SimpleNamespace(ibasho=True)), argparse.Namespace(dir=oid, pitch=-5.0, labels=0.0))
+    assert v_res == {"mode": "object", "target": oid, "object_id": oid}
+
+
+def test_v04a_places_profile_look_take_shot_and_exact_respond(tmp_path, capsys, monkeypatch):
+    from ibasho import places
+    from ibasho.cli import act, find, see
+
+    # places.from_viewer: native "global", malformed pos keeps region=="", for_sale, area, web pos_is_default
+    r = places.from_viewer(
+        {
+            "places": [
+                {
+                    "id": "p1",
+                    "name": "Cafe",
+                    "region": "Meadow",
+                    "pos": [10.4, 20.6, 30.25],
+                    "global": [256010.4, 256020.6, 30.25],
+                    "for_sale": True,
+                    "area": 1024,
+                    "rating": "General",
+                },
+                {"id": "p2", "name": "Odd", "region": "Meadow", "pos": [1, "bad", 3]},
+            ],
+            "maturity": "moderate",
+        },
+        1,
+        "moderate",
+    )
+    p_ok, p_odd = r.places
+    assert p_ok.pos == (10.0, 21.0, 30.0)
+    assert p_ok.raw_pos == (10.4, 20.6, 30.25)
+    assert p_ok.global_pos == (256010.4, 256020.6, 30.25)
+    assert p_ok.for_sale is True and p_ok.area == 1024.0
+    assert p_odd.region == "" and p_odd.pos_is_default is True
+
+    web_no_coords = places.parse_place(
+        '<div data-result-type="Parcel"><h2 class="text-accent">Plaza</h2>'
+        '<a href="https://maps.secondlife.com/secondlife/Ahern/">Map</a></div>'
+    )
+    assert web_no_coords is not None and web_no_coords.pos_is_default is True
+    web_with_coords = places.parse_place(
+        '<div data-result-type="Parcel"><h2 class="text-accent">Shop</h2>'
+        '<a href="https://maps.secondlife.com/secondlife/Ahern/10/20/30">Map</a></div>'
+    )
+    assert web_with_coords is not None and web_with_coords.pos_is_default is False
+
+    # find.places exposes sort, raw_pos, for_sale, area
+    monkeypatch.setattr(find, "in_world", lambda ctx, q, a: (r, ""))
+    f_res = find.places(
+        types.SimpleNamespace(cfg=types.SimpleNamespace(linden_grid=True, caps=types.SimpleNamespace(maturity="moderate"))),
+        argparse.Namespace(query=["cafe"], category=None, sort="traffic", guide=False, page=1),
+    )
+    assert f_res["sort"] == "traffic"
+    assert f_res["places"][0]["raw_pos"] == [10.4, 20.6, 30.25]
+    assert f_res["places"][0]["global_pos"] == [256010.4, 256020.6, 30.25]
+    assert f_res["places"][0]["for_sale"] is True
+    assert f_res["places"][0]["area"] == 1024.0
+
+    # profile unsupported vs supported JSON
+    uid = "11111111-1111-1111-1111-111111111111"
+    monkeypatch.setattr(see, "need_ibasho", lambda ctx, name: None)
+    monkeypatch.setattr(see, "names", lambda ctx, ids: {uid: {"display_name": "Alice", "username": "alice.resident"}})
+    prof_unsup_ctx = types.SimpleNamespace(
+        cfg=types.SimpleNamespace(linden_grid=True),
+        api=types.SimpleNamespace(
+            ibasho=True,
+            status=lambda: {"self": {"id": uid}},
+            has_op=lambda ns, op: False,
+            op=lambda ns, op, args=None, timeout=15: {"friends": []},
+        ),
+    )
+    u_res = see.profile(prof_unsup_ctx, argparse.Namespace(who="me"))
+    assert u_res == {"id": uid, "names": {"display_name": "Alice", "username": "alice.resident"}, "friend": None, "supported": False, "profile": None}
+
+    prof_sup_ctx = types.SimpleNamespace(
+        cfg=types.SimpleNamespace(linden_grid=True),
+        api=types.SimpleNamespace(
+            ibasho=True,
+            status=lambda: {"self": {"id": uid}},
+            has_op=lambda ns, op: op == "profile",
+            op=lambda ns, op, args=None, timeout=15: {"friends": []} if op == "friends" else {"about": "hi"},
+        ),
+    )
+    s_res = see.profile(prof_sup_ctx, argparse.Namespace(who="me"))
+    assert s_res["supported"] is True and s_res["profile"] == {"about": "hi"}
+
+    # look CLI stdout omits replayed+shown_before notify, while structured return keeps it
+    capsys.readouterr()
+    replayed_note = {
+        "seq": 5,
+        "t": 100.0,
+        "kind": "notify",
+        "data": {"id": "n-rep", "name": "ScriptDialog", "message": "Repeat", "replayed": True, "shown_before": True},
+    }
+    look_ctx = types.SimpleNamespace(
+        state_file=lambda name: tmp_path / name,
+        picture=lambda p, tag="": None,
+        api=types.SimpleNamespace(
+            ibasho=True,
+            status=lambda: {"seq": 5, "self": {"id": uid}},
+            seq=lambda: 5,
+            events=lambda since: [replayed_note],
+            op=lambda ns, op, args=None, timeout=15: (
+                {"region": {"name": "Meadow"}, "parcel": {}}
+                if op == "parcel"
+                else {"people": []}
+                if op == "people"
+                else {"objects": [], "timed_out": True, "missing": ["m1"]}
+                if op == "nearby"
+                else {"sessions": []}
+            ),
+        ),
+    )
+    monkeypatch.setattr(see, "position", lambda ctx: {"region": [10.0, 20.0, 30.0]})
+    monkeypatch.setattr(see, "unread_line", lambda ctx: None)
+    l_res = see.look(look_ctx, argparse.Namespace(all=True, noshot=True, labels=0.0, ui=False))
+    assert "Repeat" not in capsys.readouterr().out
+    assert l_res["events"] == [replayed_note]
+    assert l_res["objects_timed_out"] is True
+    assert l_res["objects_missing"] == ["m1"]
+    assert l_res["people_frame"] == "agent"
+    assert l_res["objects_frame"] == "object_region"
+
+    # take_shot records requested_at and completed_at without PIL dependency if Image mocked
+    import PIL.Image as pil_img
+
+    class _FakeImg:
+        width = 800
+        size = (800, 600)
+
+        def convert(self, mode):
+            return self
+
+        def save(self, path):
+            path.write_bytes(b"png")
+
+    monkeypatch.setattr(pil_img, "open", lambda path: _FakeImg())
+    shot_ctx = types.SimpleNamespace(
+        cfg=types.SimpleNamespace(shots_dir=tmp_path / "shots"),
+        state_file=lambda name: tmp_path / name,
+        api=types.SimpleNamespace(cmd=lambda ns, op, args=None, timeout=90: {"ok": True}),
+    )
+    monkeypatch.setattr(see.time, "time", iter([1000.0, 1001.5]).__next__)
+    see.take_shot(shot_ctx)
+    assert shot_ctx.last_shot["requested_at"] == 1000.0
+    assert shot_ctx.last_shot["completed_at"] == 1001.5
+    assert shot_ctx.last_shot["win"] == [800, 600]
+
+    # Two-dialog exact-UUID respond targets older dialog and leaves newer dialog untouched
+    older_id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    newer_id = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+    posts = []
+    dlg_api = types.SimpleNamespace(
+        recent=lambda kinds=None: [
+            {"seq": 1, "kind": "notify", "data": {"id": older_id, "name": "ScriptDialog", "form": [{"type": "button", "name": "Keep", "text": "Keep"}]}},
+            {"seq": 2, "kind": "notify", "data": {"id": newer_id, "name": "ScriptDialog", "form": [{"type": "button", "name": "Keep", "text": "Keep"}]}},
+        ],
+        post=lambda mod, op, args=None: posts.append((mod, op, args)),
+    )
+    resp_res = act.respond(types.SimpleNamespace(api=dlg_api), argparse.Namespace(id=older_id, answer="Keep", cancel=False))
+    assert resp_res["notification_id"] == older_id
+    assert posts == [("LLNotifications", "respond", {"uuid": older_id, "response": {"Keep": True}})]
 
 
 def test_v04a_dialog_notifications_and_oversized_bounds():
@@ -686,11 +903,32 @@ def test_v04a_dialog_notifications_and_oversized_bounds():
     assert s1["data"]["form"][0]["enabled"] is True
     assert s2["data"]["form"][0]["enabled"] is False
 
+    # Oversized notify fits under _MAX_DATA_BYTES while preserving identity, form, and omission markers
+    big_notify = {
+        "id": "notif-big",
+        "name": "ScriptDialog",
+        "type": "notify",
+        "replayed": False,
+        "shown_before": False,
+        "message": "M" * 3000,
+        "form": [{"type": "button", "name": f"Btn{i}", "text": f"Button {i}", "enabled": True} for i in range(60)],
+        "extra_blob": "Z" * 3000,
+    }
+    s_big_notify = slai_ext.serialize_wake(
+        Wake("notify", seq=12, t=3.0, event={"kind": "notify", "seq": 12, "t": 3.0, "data": big_notify})
+    )
+    encoded_notify = json.dumps(s_big_notify["data"], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    assert len(encoded_notify) <= slai_ext._MAX_DATA_BYTES
+    assert s_big_notify["data"]["id"] == "notif-big"
+    assert s_big_notify["data"]["_truncated"] is True
+    assert s_big_notify["data"].get("omitted_form_items", 0) > 0 or s_big_notify["data"].get("omitted_keys", 0) > 0
+
     oversized = {f"k{i}": "x" * 200 for i in range(50)}
     s_big = slai_ext.serialize_wake(
-        Wake("chat", seq=12, t=3.0, event={"kind": "chat", "seq": 12, "t": 3.0, "data": oversized})
+        Wake("chat", seq=13, t=4.0, event={"kind": "chat", "seq": 13, "t": 4.0, "data": oversized})
     )
     assert s_big["data"]["_truncated"] is True
+    assert s_big["data"]["values_omitted"] is True
     assert s_big["data"]["omitted_keys"] == 10
 
     watcher = object.__new__(Watcher)

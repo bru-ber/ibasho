@@ -127,8 +127,7 @@ def run(
             if not structured and res is not None:
                 print(res)
         if structured and res is not None:
-            from . import slai_ext
-            return Result(slai_ext.serialize_structured(res), ctx.pictures)
+            return Result(json.dumps(res, ensure_ascii=False), ctx.pictures)
         return Result(_local.stdout.getvalue().strip(), ctx.pictures)
     except Failed:
         raise
